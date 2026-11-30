@@ -136,14 +136,30 @@ remote.cert:
   es: El certificado del servidor no es de confianza
   pt-BR: O certificado do servidor não é confiável
   ja: サーバーの証明書は信頼されていません
+remote.source_changed:
+  en: The source changed during the transfer. Check the remaining files.
+  zh-TW: 來源在傳輸期間已變更，請檢查剩餘檔案。
+  zh-CN: 源项目在传输期间发生了变化，请检查剩余文件。
+  de: Die Quelle hat sich während der Übertragung geändert. Prüfen Sie die verbleibenden Dateien.
+  es: El origen cambió durante la transferencia. Comprueba los archivos restantes.
+  pt-BR: A origem mudou durante a transferência. Verifique os arquivos restantes.
+  ja: 転送中に転送元が変更されました。残っているファイルを確認してください。
+remote.commit_unknown:
+  en: The device did not confirm the upload. Check the destination before trying again.
+  zh-TW: 裝置尚未確認上傳結果。請先檢查目的地，再重試。
+  zh-CN: 设备未确认上传结果，请先检查目标目录再重试。
+  de: Das Gerät hat den Upload nicht bestätigt. Prüfen Sie das Ziel vor einem erneuten Versuch.
+  es: El dispositivo no confirmó la carga. Comprueba el destino antes de reintentar.
+  pt-BR: O dispositivo não confirmou o envio. Confira o destino antes de tentar novamente.
+  ja: デバイスからアップロードの確認がありません。再試行する前に転送先を確認してください。
 remote.read_only:
-  en: Arke can only read from phones for now
-  zh-TW: Arke 目前只能讀取手機上的檔案
-  zh-CN: Arke 目前只能读取手机上的文件
-  de: Arke kann von Telefonen vorerst nur lesen
-  es: Por ahora Arke solo puede leer de los teléfonos
-  pt-BR: Por enquanto o Arke só consegue ler de celulares
-  ja: 現在、Arke はスマートフォンからの読み取りにのみ対応しています
+  en: This location on the device is read-only
+  zh-TW: 裝置上的這個位置為唯讀
+  zh-CN: 设备上的这个位置是只读的
+  de: Dieser Speicherort auf dem Gerät ist schreibgeschützt
+  es: Esta ubicación del dispositivo es de solo lectura
+  pt-BR: Este local no dispositivo é somente leitura
+  ja: デバイス上のこの場所は読み取り専用です
 remote.locked:
   en: The phone denied access. Unlock it and choose File transfer on it
   zh-TW: 手機拒絕存取。請解鎖手機，並在手機上選擇「檔案傳輸」

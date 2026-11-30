@@ -1,9 +1,9 @@
-//! Remote locations (SFTP, WebDAV) in the shell layer: [`RemoteShell`] wraps the Windows shell
+//! Remote locations (SFTP, WebDAV, MTP) in the shell layer: [`RemoteShell`] wraps the Windows shell
 //! and handles every call that involves a remote URL, so the explorer runs its usual file
 //! operations (copy, move, rename, new folder, delete, open, clipboard) on servers too.
 //!
-//! - Copying in uploads, copying out downloads, moves on one server are renames; nothing is
-//!   ever overwritten (a taken name gets " (2)").
+//! - Copying in uploads, copying out downloads, and a taken name gets " (2)".
+//! - Moves on one server use a rename. MTP uses a device-side move when supported.
 //! - Deleting on a server is permanent (the explorer confirms first); there is no undo.
 //! - Opening downloads to the cache under `%TEMP%` and opens that copy. Changes to it are not
 //!   uploaded back.
@@ -11,13 +11,16 @@
 //!   from the file) answer "not available" for remote paths.
 
 use std::collections::HashSet;
+use std::io::{self, Seek as _};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, SystemTime};
 
+use arke_core::EntryKind;
 use arke_core::remote::RemoteUrl;
-use arke_core::{Entry, EntryKind};
+use arke_remote::hub::TransferEntry;
+use arke_remote::mtp::Object;
 use arke_remote::{RemoteError, Remotes, TransferSink};
 use parking_lot::Mutex;
 
@@ -73,11 +76,54 @@ fn free_name(name: &str, is_dir: bool, taken: &HashSet<String>) -> String {
     }
 }
 
+fn remote_path_component(name: &str) -> bool {
+    !name.is_empty() && !matches!(name, "." | "..") && !name.contains(['/', '\\', '\0'])
+}
+
+fn transfer_stays_in_place(
+    from: &RemoteUrl,
+    to: &RemoteUrl,
+    is_move: bool,
+) -> Result<bool, RemoteError> {
+    if !from.same_origin(to) {
+        return Ok(false);
+    }
+    if from.is_root()
+        || from.path == to.path
+        || to
+            .path
+            .strip_prefix(&from.path)
+            .is_some_and(|tail| tail.starts_with('/'))
+    {
+        return Err(io::Error::from(io::ErrorKind::InvalidInput).into());
+    }
+    Ok(is_move && from.parent().is_some_and(|parent| parent.path == to.path))
+}
+
+fn folder_link(path: &Path, meta: &std::fs::Metadata) -> bool {
+    #[cfg(windows)]
+    {
+        use std::os::windows::fs::{FileTypeExt as _, MetadataExt as _};
+        // Junctions can be reported as directories. A name-surrogate resolves via read_link.
+        const DIRECTORY_REPARSE_POINT: u32 = 0x10 | 0x400;
+        meta.file_type().is_symlink_dir()
+            || (meta.file_attributes() & DIRECTORY_REPARSE_POINT == DIRECTORY_REPARSE_POINT
+                && std::fs::read_link(path).is_ok())
+    }
+    #[cfg(not(windows))]
+    {
+        meta.is_symlink() && std::fs::metadata(path).is_ok_and(|m| m.is_dir())
+    }
+}
+
 /// Local size of a file or folder tree (links are not followed into).
 fn local_size(path: &Path) -> u64 {
     let Ok(meta) = std::fs::symlink_metadata(path) else {
         return 0;
     };
+    if folder_link(path, &meta) {
+        return 0;
+    }
     if meta.is_dir() {
         std::fs::read_dir(path).map_or(0, |rd| {
             rd.filter_map(Result::ok)
@@ -95,26 +141,30 @@ fn upload_tree(
     local: &Path,
     url: &RemoteUrl,
     sink: &Sink<'_>,
+    is_move: bool,
 ) -> Result<(), RemoteError> {
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
     let meta = std::fs::symlink_metadata(local)?;
+    if folder_link(local, &meta) {
+        if is_move {
+            return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+        }
+        return Ok(());
+    }
     if meta.is_dir() {
         match remotes.mkdir(url) {
-            Ok(()) | Err(RemoteError::Exists) => {}
+            Ok(()) => {}
+            Err(RemoteError::Exists) if !url.scheme.is_mtp() => {}
             Err(e) => return Err(e),
         }
         for item in std::fs::read_dir(local)? {
             let item = item?;
             let name = item.file_name().to_string_lossy().into_owned();
-            upload_tree(remotes, &item.path(), &url.join(&name), sink)?;
+            upload_tree(remotes, &item.path(), &url.join(&name), sink, is_move)?;
         }
         sink.item_done();
-        return Ok(());
-    }
-    if meta.is_symlink() && std::fs::metadata(local).is_ok_and(|m| m.is_dir()) {
-        // A folder link: skipped rather than followed (it may loop).
         return Ok(());
     }
     let mut file = std::fs::File::open(local)?;
@@ -124,39 +174,129 @@ fn upload_tree(
     Ok(())
 }
 
-/// Copies a remote file or folder to `local` (which must not exist yet).
-fn download_tree(
+/// Device objects copied successfully, in child-before-parent order.
+#[derive(Debug, Default)]
+pub(crate) struct PhoneCopies(Vec<(RemoteUrl, Object)>);
+
+impl PhoneCopies {
+    pub(crate) fn finish_move(
+        &self,
+        remotes: &Remotes,
+        source: &RemoteUrl,
+        sink: &dyn TransferSink,
+    ) -> Result<(), RemoteError> {
+        if !source.scheme.is_mtp() {
+            return remotes.delete(source, sink);
+        }
+        if self.0.last().is_none_or(|(url, _)| url != source) {
+            return Err(RemoteError::SourceChanged);
+        }
+        for (url, object) in &self.0 {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
+            }
+            remotes.remove_copied(url, object)?;
+        }
+        Ok(())
+    }
+}
+
+/// A remote destination reuses one spool file for all children, preserving their original names.
+enum CopyTarget<'a> {
+    Local(PathBuf),
+    Remote(RemoteUrl, &'a Path),
+}
+
+impl CopyTarget<'_> {
+    fn child(&self, name: &str) -> Self {
+        match self {
+            Self::Local(dir) => Self::Local(dir.join(arke_remote::hub::local_name(name))),
+            Self::Remote(dir, spool) => Self::Remote(dir.join(name), spool),
+        }
+    }
+}
+
+fn copy_remote_tree(
     remotes: &Remotes,
     url: &RemoteUrl,
-    entry: &Entry,
-    local: &Path,
+    source: &TransferEntry,
+    target: &CopyTarget<'_>,
     sink: &Sink<'_>,
+    mut moved: Option<&mut PhoneCopies>,
 ) -> Result<(), RemoteError> {
     if sink.cancelled() {
         return Err(RemoteError::Cancelled);
     }
-    match entry.kind {
+    match source.entry.kind {
         EntryKind::Dir => {
-            std::fs::create_dir_all(local)?;
-            for child in remotes.list(url)? {
-                if child.kind == EntryKind::File {
-                    sink.add_total(child.size);
+            match target {
+                CopyTarget::Local(dir) => std::fs::create_dir(dir)?,
+                CopyTarget::Remote(dir, _) => remotes.mkdir(dir)?,
+            }
+            let mut names = HashSet::new();
+            for child in remotes.transfer_children(url)? {
+                let name = &child.entry.name;
+                if !remote_path_component(name) || !names.insert(Arc::clone(name)) {
+                    return Err(io::Error::from(io::ErrorKind::InvalidData).into());
                 }
-                let name = arke_remote::hub::local_name(&child.name);
-                download_tree(
+                if child.entry.kind == EntryKind::File {
+                    let legs = if matches!(target, CopyTarget::Remote(..)) {
+                        2
+                    } else {
+                        1
+                    };
+                    sink.add_total(child.entry.size.saturating_mul(legs));
+                }
+                copy_remote_tree(
                     remotes,
-                    &url.join(&child.name),
+                    &url.join(name),
                     &child,
-                    &local.join(name),
+                    &target.child(name),
                     sink,
+                    moved.as_deref_mut(),
                 )?;
             }
         }
-        // A folder link on the server is not followed (it may loop).
-        EntryKind::Link { is_dir: true } => return Ok(()),
-        EntryKind::File | EntryKind::Link { is_dir: false } => {
-            remotes.download_file(url, local, sink)?;
+        EntryKind::Link { is_dir: true } => {
+            if moved.is_some() {
+                return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+            }
+            return Ok(());
         }
+        EntryKind::File | EntryKind::Link { is_dir: false } => {
+            let download = |file: &mut std::fs::File| -> Result<u64, RemoteError> {
+                remotes.download_listed(url, source.phone.as_ref(), file, sink)?;
+                let bytes = file.metadata()?.len();
+                if source.entry.size != 0 && bytes != source.entry.size {
+                    return Err(RemoteError::SourceChanged);
+                }
+                Ok(bytes)
+            };
+            match target {
+                CopyTarget::Local(path) => {
+                    let mut file = std::fs::File::create_new(path)?;
+                    if let Err(err) = download(&mut file) {
+                        drop(file);
+                        let _ = std::fs::remove_file(path);
+                        return Err(err);
+                    }
+                }
+                CopyTarget::Remote(dest, spool) => {
+                    let mut file = std::fs::File::options()
+                        .read(true)
+                        .write(true)
+                        .create(true)
+                        .truncate(true)
+                        .open(spool)?;
+                    let len = download(&mut file)?;
+                    file.rewind()?;
+                    remotes.upload_new_file(dest, &mut file, len, sink)?;
+                }
+            }
+        }
+    }
+    if let (Some(copies), Some(object)) = (moved, &source.phone) {
+        copies.0.push((url.clone(), object.clone()));
     }
     sink.item_done();
     Ok(())
@@ -183,6 +323,8 @@ pub(crate) struct VirtualItem {
     pub(crate) rel: String,
     /// The file on the server; `None` for a folder.
     pub(crate) url: Option<RemoteUrl>,
+    /// Listed phone object and its original path, including folders.
+    pub(crate) phone: Option<(RemoteUrl, Object)>,
     /// Bytes, for files whose size is listed.
     pub(crate) size: Option<u64>,
     pub(crate) modified: Option<SystemTime>,
@@ -256,14 +398,21 @@ impl Listing {
 
     /// The items given that are read in full (as [`Self::fully_read`]) and not handed over for
     /// deletion yet, with their paths; each is handed over once.
-    pub(crate) fn take_fully_read(&self) -> Vec<(RemoteUrl, PathBuf)> {
+    pub(crate) fn take_fully_read(&self) -> Vec<(RemoteUrl, PathBuf, PhoneCopies)> {
         self.tops
             .iter()
             .zip(&self.taken)
             .filter(|(top, _)| top.whole && !top.range.is_empty())
             .filter(|(top, _)| top.range.clone().all(|i| self.was_read(i)))
             .filter(|(_, taken)| !taken.swap(true, Ordering::Relaxed))
-            .map(|(top, _)| (top.url.clone(), top.path.clone()))
+            .map(|(top, _)| {
+                let objects = self.items[top.range.clone()]
+                    .iter()
+                    .rev()
+                    .filter_map(|item| item.phone.clone())
+                    .collect();
+                (top.url.clone(), top.path.clone(), PhoneCopies(objects))
+            })
             .collect()
     }
 }
@@ -276,7 +425,8 @@ pub(crate) fn list_virtual(remotes: &Remotes, sources: &[PathBuf]) -> Result<Lis
     let mut taken = HashSet::new();
     for source in sources {
         let url = remote(source).ok_or(RemoteError::NotFound)?;
-        let entry = remotes.stat(&url)?;
+        let source_entry = remotes.transfer_entry(&url)?;
+        let entry = &source_entry.entry;
         let name = free_name(
             &arke_remote::hub::local_name(&entry.name),
             entry.is_dir_like(),
@@ -284,7 +434,7 @@ pub(crate) fn list_virtual(remotes: &Remotes, sources: &[PathBuf]) -> Result<Lis
         );
         taken.insert(name.to_lowercase());
         let start = listing.items.len();
-        let whole = list_tree(remotes, &url, &entry, name, &mut listing.items)?;
+        let whole = list_tree(remotes, &url, &source_entry, name, &mut listing.items)?;
         let range = start..listing.items.len();
         listing.tops.push(Top {
             url,
@@ -310,7 +460,7 @@ pub(crate) fn list_virtual(remotes: &Remotes, sources: &[PathBuf]) -> Result<Lis
 fn list_tree(
     remotes: &Remotes,
     url: &RemoteUrl,
-    entry: &Entry,
+    source: &TransferEntry,
     rel: String,
     out: &mut Vec<VirtualItem>,
 ) -> Result<bool, RemoteError> {
@@ -318,17 +468,28 @@ fn list_tree(
         log::warn!("not handed to another program, the name is too long: {rel}");
         return Ok(false);
     }
+    let entry = &source.entry;
     match entry.kind {
         EntryKind::Dir => {
             let mut whole = true;
             let mut taken = HashSet::new();
+            let mut phone_names = HashSet::new();
             out.push(VirtualItem {
                 rel: rel.clone(),
                 url: None,
+                phone: source.phone.clone().map(|object| (url.clone(), object)),
                 size: None,
                 modified: entry.modified,
             });
-            for child in remotes.list(url)? {
+            for child_source in remotes.transfer_children(url)? {
+                let child = &child_source.entry;
+                if url.scheme.is_mtp()
+                    && (!remote_path_component(&child.name)
+                        || !phone_names.insert(Arc::clone(&child.name)))
+                {
+                    whole = false;
+                    continue;
+                }
                 let name = free_name(
                     &arke_remote::hub::local_name(&child.name),
                     child.is_dir_like(),
@@ -336,7 +497,13 @@ fn list_tree(
                 );
                 taken.insert(name.to_lowercase());
                 let child_url = url.join(&child.name);
-                whole &= list_tree(remotes, &child_url, &child, format!("{rel}\\{name}"), out)?;
+                whole &= list_tree(
+                    remotes,
+                    &child_url,
+                    &child_source,
+                    format!("{rel}\\{name}"),
+                    out,
+                )?;
             }
             Ok(whole)
         }
@@ -346,6 +513,7 @@ fn list_tree(
             out.push(VirtualItem {
                 rel,
                 url: Some(url.clone()),
+                phone: source.phone.clone().map(|object| (url.clone(), object)),
                 size: (entry.kind == EntryKind::File).then_some(entry.size),
                 modified: entry.modified,
             });
@@ -451,7 +619,8 @@ pub(crate) fn stage_local_copies(
             out.push(path.clone());
             continue;
         };
-        let entry = remotes.stat(&url)?;
+        let source = remotes.transfer_entry(&url)?;
+        let entry = &source.entry;
         if progress.bytes.load(Ordering::Relaxed) + entry.size > max {
             return Err(RemoteError::TooLarge);
         }
@@ -463,7 +632,14 @@ pub(crate) fn stage_local_copies(
             d
         };
         let local = dir.join(arke_remote::hub::local_name(&entry.name));
-        download_tree(remotes, &url, &entry, &local, &sink)?;
+        copy_remote_tree(
+            remotes,
+            &url,
+            &source,
+            &CopyTarget::Local(local.clone()),
+            &sink,
+            None,
+        )?;
         if progress.bytes.load(Ordering::Relaxed) > max {
             return Err(RemoteError::TooLarge);
         }
@@ -816,6 +992,16 @@ impl RemoteShell {
         sink: &Sink<'_>,
     ) -> Result<(), ShellError> {
         let remotes = &*self.remotes;
+        if is_move
+            && sources
+                .iter()
+                .filter_map(|source| remote(source))
+                .any(|from| {
+                    from.scheme.is_mtp() && from.parent().is_none_or(|parent| parent.is_root())
+                })
+        {
+            return Err(RemoteError::ReadOnly.into());
+        }
         let Some(to) = remote(dest) else {
             return self.download_into(sources, dest, is_move, owner, sink);
         };
@@ -824,21 +1010,14 @@ impl RemoteShell {
             .iter()
             .map(|e| e.name.to_lowercase())
             .collect();
-        // Totals first, so the progress bar is right from the start.
-        for source in sources {
-            match remote(source) {
-                None => sink.add_total(local_size(source)),
-                Some(url) => {
-                    if let Ok(e) = remotes.stat(&url)
-                        && e.kind == EntryKind::File
-                    {
-                        sink.add_total(e.size);
-                    }
-                }
-            }
+        for source in sources.iter().filter(|source| remote(source).is_none()) {
+            sink.add_total(local_size(source));
         }
         let mut moved_local = Vec::new();
         for source in sources {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled.into());
+            }
             match remote(source) {
                 None => {
                     let name = source
@@ -847,32 +1026,50 @@ impl RemoteShell {
                     let is_dir = source.is_dir();
                     let name = free_name(&name, is_dir, &taken);
                     taken.insert(name.to_lowercase());
-                    upload_tree(remotes, source, &to.join(&name), sink)?;
+                    upload_tree(remotes, source, &to.join(&name), sink, is_move)?;
                     if is_move {
                         moved_local.push(source.clone());
                     }
                 }
                 Some(from) => {
-                    let entry = remotes.stat(&from)?;
+                    if transfer_stays_in_place(&from, &to, is_move)? {
+                        sink.item_done();
+                        continue;
+                    }
+                    let source_entry = remotes.transfer_entry(&from)?;
+                    let entry = &source_entry.entry;
                     let name = free_name(&entry.name, entry.is_dir_like(), &taken);
                     taken.insert(name.to_lowercase());
                     let target = to.join(&name);
-                    if is_move && from.same_origin(&to) {
+                    if is_move && from.same_origin(&to) && !from.scheme.is_mtp() {
                         remotes.rename(&from, &target)?;
                         sink.item_done();
                         continue;
                     }
-                    // Between servers (or a copy on one server: SFTP has no server-side copy):
-                    // through a local staging folder.
+                    if is_move
+                        && let Some(object) = &source_entry.phone
+                        && remotes.try_phone_move(&from, &target, object)?
+                    {
+                        sink.item_done();
+                        continue;
+                    }
+                    if entry.kind == EntryKind::File {
+                        sink.add_total(entry.size.saturating_mul(2));
+                    }
                     let stage = stage_dir(remotes)?;
-                    let cleanup = StageGuard(Some(stage.clone()));
-                    let local = stage.join(arke_remote::hub::local_name(&entry.name));
-                    let result = download_tree(remotes, &from, &entry, &local, sink)
-                        .and_then(|()| upload_tree(remotes, &local, &target, sink));
-                    drop(cleanup);
-                    result?;
+                    let spool = stage.join("data");
+                    let _cleanup = StageGuard(Some(stage));
+                    let mut copies = PhoneCopies::default();
+                    copy_remote_tree(
+                        remotes,
+                        &from,
+                        &source_entry,
+                        &CopyTarget::Remote(target, &spool),
+                        sink,
+                        is_move.then_some(&mut copies),
+                    )?;
                     if is_move {
-                        remotes.delete(&from, sink)?;
+                        copies.finish_move(remotes, &from, sink)?;
                     }
                 }
             }
@@ -921,13 +1118,14 @@ impl RemoteShell {
         let mut entries = Vec::new();
         for source in remote_sources {
             let url = Self::need(source)?;
-            let entry = remotes.stat(&url)?;
-            if entry.kind == EntryKind::File {
-                sink.add_total(entry.size);
+            let source = remotes.transfer_entry(&url)?;
+            if source.entry.kind == EntryKind::File {
+                sink.add_total(source.entry.size);
             }
-            entries.push((url, entry));
+            entries.push((url, source));
         }
-        for (url, entry) in entries {
+        for (url, source) in entries {
+            let entry = &source.entry;
             let name = free_name(
                 &arke_remote::hub::local_name(&entry.name),
                 entry.is_dir_like(),
@@ -935,16 +1133,17 @@ impl RemoteShell {
             );
             taken.insert(name.to_lowercase());
             let local = dest.join(&name);
-            if let Err(e) = download_tree(remotes, &url, &entry, &local, sink) {
-                // Leave no half-copied file behind; a partly copied folder stays for the user to
-                // inspect (its files are complete).
-                if entry.kind == EntryKind::File {
-                    let _ = std::fs::remove_file(&local);
-                }
-                return Err(e.into());
-            }
+            let mut copies = PhoneCopies::default();
+            copy_remote_tree(
+                remotes,
+                &url,
+                &source,
+                &CopyTarget::Local(local),
+                sink,
+                is_move.then_some(&mut copies),
+            )?;
             if is_move {
-                remotes.delete(&url, sink)?;
+                copies.finish_move(remotes, &url, sink)?;
             }
         }
         Ok(())
@@ -1507,6 +1706,144 @@ mod tests {
             cache.path().to_path_buf(),
         );
         (devices, remotes, cache)
+    }
+
+    #[test]
+    fn move_cleanup_preserves_new_files_and_replacements() {
+        let (_, remotes, cache) = phone();
+        let dir = remote(Path::new("mtp://phone/Internal/DCIM")).unwrap();
+        let file = dir.join("a.jpg");
+        let copy = cache.path().join("copy");
+        let progress = OpProgress::default();
+        let sink = Sink(&progress);
+        let mut copied = PhoneCopies::default();
+        copy_remote_tree(
+            &remotes,
+            &dir,
+            &remotes.transfer_entry(&dir).unwrap(),
+            &CopyTarget::Local(copy.clone()),
+            &sink,
+            Some(&mut copied),
+        )
+        .unwrap();
+        let added = dir.join("new.jpg");
+        remotes.create_empty(&added).unwrap();
+        assert!(matches!(
+            copied.finish_move(&remotes, &dir, &sink),
+            Err(RemoteError::SourceChanged)
+        ));
+        assert!(remotes.stat(&added).is_ok());
+        assert_eq!(std::fs::read(copy.join("a.jpg")).unwrap(), b"jpeg bytes");
+        let old = remotes.transfer_entry(&added).unwrap().phone.unwrap();
+        remotes.rename(&added, &file).unwrap();
+        remotes.create_empty(&added).unwrap();
+        assert!(matches!(
+            remotes.download_listed(&added, Some(&old), &mut Vec::new(), &sink),
+            Err(RemoteError::SourceChanged)
+        ));
+        assert!(matches!(
+            remotes.remove_copied(&added, &old),
+            Err(RemoteError::SourceChanged)
+        ));
+        assert!(remotes.stat(&added).is_ok());
+
+        let mut content = &b"one"[..];
+        let preview = dir.join("preview.txt");
+        remotes
+            .upload_file(Path::new(""), &preview, &mut content, 3, &sink)
+            .unwrap();
+        assert_eq!(remotes.read(&preview, 3).unwrap(), b"one");
+        remotes.rename(&preview, &dir.join("old.txt")).unwrap();
+        remotes
+            .upload_file(Path::new(""), &preview, &mut &b"two"[..], 3, &sink)
+            .unwrap();
+        assert_eq!(remotes.read(&preview, 3).unwrap(), b"two");
+    }
+
+    #[test]
+    fn server_to_phone_preserves_names_that_collide_on_windows() {
+        use arke_remote::dav::{Progress, Request, Transport};
+        struct Dav;
+        impl Transport for Dav {
+            fn send(
+                &self,
+                req: Request<'_>,
+                out: &mut dyn io::Write,
+                _: Progress<'_>,
+            ) -> arke_remote::RemoteResult<u16> {
+                if req.method == "PROPFIND" {
+                    out.write_all(b"<multistatus xmlns='DAV:'>")?;
+                    for (href, props) in [
+                        ("/docs/", "<resourcetype><collection/></resourcetype>"),
+                        ("/docs/a%3Ab", "<getcontentlength>1</getcontentlength>"),
+                        ("/docs/a%3Fb", "<getcontentlength>1</getcontentlength>"),
+                    ] {
+                        write!(
+                            out,
+                            "<response><href>{href}</href><propstat><prop>{props}</prop><status>HTTP/1.1 200 OK</status></propstat></response>"
+                        )?;
+                    }
+                    out.write_all(b"</multistatus>")?;
+                    return Ok(207);
+                }
+                match (req.method, req.url.rsplit('/').next()) {
+                    ("GET", Some("a%3Ab")) => out.write_all(b"A")?,
+                    ("GET", Some("a%3Fb")) => out.write_all(b"B")?,
+                    _ => return Ok(404),
+                }
+                Ok(200)
+            }
+        }
+        let (devices, _, cache) = phone();
+        let remotes = Remotes::new(arke_remote::RemotesConfig {
+            known_hosts: None,
+            cache_dir: cache.path().to_owned(),
+            secrets: Arc::new(arke_remote::creds::NoSecrets),
+            portable: devices,
+            transport: Arc::new(Dav),
+        });
+        let from = RemoteUrl::parse_input("https://server/docs").unwrap();
+        let to = RemoteUrl::parse_input("mtp://phone/Internal/docs").unwrap();
+        let source = remotes.transfer_entry(&from).unwrap();
+        let progress = OpProgress::default();
+        let spool = cache.path().join("one-file");
+        copy_remote_tree(
+            &remotes,
+            &from,
+            &source,
+            &CopyTarget::Remote(to.clone(), &spool),
+            &Sink(&progress),
+            None,
+        )
+        .unwrap();
+        assert_eq!(remotes.read(&to.join("a:b"), 1).unwrap(), b"A");
+        assert_eq!(remotes.read(&to.join("a?b"), 1).unwrap(), b"B");
+    }
+
+    #[cfg(windows)]
+    #[test]
+    fn moving_a_tree_with_a_directory_link_preserves_its_source() {
+        let (_, remotes, cache) = phone();
+        let tree = cache.path().join("tree");
+        let target = cache.path().join("outside");
+        std::fs::create_dir(&tree).unwrap();
+        std::fs::create_dir(&target).unwrap();
+        let link = tree.join("link");
+        let result = std::process::Command::new("cmd")
+            .args(["/c", "mklink", "/J"])
+            .arg(&link)
+            .arg(&target)
+            .output()
+            .unwrap();
+        assert!(result.status.success());
+        let dest = remote(Path::new("mtp://phone/Internal/tree")).unwrap();
+        let progress = OpProgress::default();
+        let result = upload_tree(&remotes, &tree, &dest, &Sink(&progress), true);
+        assert!(
+            matches!(result, Err(RemoteError::Local(err)) if err.kind() == io::ErrorKind::Unsupported)
+        );
+        assert!(std::fs::read_link(link).is_ok());
+        assert!(remotes.stat(&dest.join("link")).is_err());
     }
 
     fn entries(dir: &Path) -> usize {

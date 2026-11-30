@@ -380,9 +380,22 @@ impl SftpConn {
         self.sftp.open(path).await.map_err(sftp_error)
     }
 
-    /// Creates (or truncates) for writing.
-    pub(crate) async fn create(&self, path: &str) -> RemoteResult<russh_sftp::client::fs::File> {
-        self.sftp.create(path).await.map_err(sftp_error)
+    /// Opens a new upload, failing on an existing file when requested.
+    pub(crate) async fn create(
+        &self,
+        path: &str,
+        exclusive: bool,
+    ) -> RemoteResult<russh_sftp::client::fs::File> {
+        use russh_sftp::protocol::OpenFlags;
+        let mode = if exclusive {
+            OpenFlags::EXCLUDE
+        } else {
+            OpenFlags::TRUNCATE
+        };
+        self.sftp
+            .open_with_flags(path, OpenFlags::CREATE | OpenFlags::WRITE | mode)
+            .await
+            .map_err(sftp_error)
     }
 
     /// Up to `len` bytes from the start.

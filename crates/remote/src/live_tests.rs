@@ -132,6 +132,14 @@ fn browses_and_changes_a_real_sftp_server() {
     hub.download_file(&url.join("new/moved.bin"), &down, &NoProgress)
         .unwrap();
     assert_eq!(std::fs::read(&down).unwrap(), b"uploaded bytes");
+    assert!(
+        hub.upload_new_file(&url.join("new/moved.bin"), &mut &b"x"[..], 1, &NoProgress)
+            .is_err()
+    );
+    assert_eq!(
+        std::fs::read(root.join("new/moved.bin")).unwrap(),
+        b"uploaded bytes"
+    );
     hub.delete(&url.join("new"), &NoProgress).unwrap();
     assert!(
         !root.join("new").exists(),
@@ -236,6 +244,14 @@ fn browses_and_changes_a_webdav_server_over_winhttp() {
     .unwrap();
     assert_eq!(
         std::fs::read(root.join("My Docs").join("new.txt")).unwrap(),
+        b"put me"
+    );
+    assert!(matches!(
+        hub.upload_new_file(&docs.join("new.txt"), &mut &b"x"[..], 1, &NoProgress),
+        Err(RemoteError::Exists)
+    ));
+    assert_eq!(
+        std::fs::read(root.join("My Docs/new.txt")).unwrap(),
         b"put me"
     );
     hub.mkdir(&url.join("Sub")).unwrap();

@@ -159,7 +159,8 @@ Arke wurde in [Ruan Yifengs Tech-Wochenrückblick #420](https://www.ruanyifeng.c
 - OneDrive und andere Cloud-Ordner mit Synchronisierungsstatus. Vorschauen laden nie Dateien herunter,
   die nur online verfügbar sind.
 - Smartphones und andere per USB verbundene Geräte erscheinen unter Dieser PC: durchsuchen, Dateien
-  öffnen und auf den PC kopieren (vorerst nur lesend, auf dem Gerät ändert sich nichts).
+  öffnen und auf den PC kopieren. Im Dateiübertragungsmodus von Android lassen sich Dateien auch auf
+  beschreibbaren Speicher kopieren, erstellen, umbenennen und dauerhaft löschen. Das gilt auch für Ordner.
 - Archive: zip und 7z (auch kennwortgeschützte), tar (.gz, .xz, .bz2, .zst) und RAR in der Vorschau anzeigen und extrahieren, als
   zip komprimieren. RAR und die tar-Varianten xz / bzip2 / zstd nutzen die in Windows enthaltene
   libarchive (am besten ab Windows 11 23H2).

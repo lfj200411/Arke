@@ -272,7 +272,10 @@ unsafe fn describe_medium(medium: &STGMEDIUM) -> String {
 
 /// Deletes the originals of items another program moved, read in full (with the paths the panes
 /// show them under), on a thread of its own; then the panes showing their folders relist.
-fn delete_moved(remotes: &Arc<Remotes>, moved: Vec<(RemoteUrl, PathBuf)>) {
+fn delete_moved(
+    remotes: &Arc<Remotes>,
+    moved: Vec<(RemoteUrl, PathBuf, crate::remote_shell::PhoneCopies)>,
+) {
     if moved.is_empty() {
         return;
     }
@@ -280,8 +283,8 @@ fn delete_moved(remotes: &Arc<Remotes>, moved: Vec<(RemoteUrl, PathBuf)>) {
     let remotes = Arc::clone(remotes);
     crate::platform::spawn_thread("remote-moved-out", move || {
         let mut folders: Vec<PathBuf> = Vec::new();
-        for (url, path) in moved {
-            match remotes.delete(&url, &arke_remote::NoProgress) {
+        for (url, path, copies) in moved {
+            match copies.finish_move(&remotes, &url, &arke_remote::NoProgress) {
                 Ok(()) => log::info!("{url} moved to another program, original deleted"),
                 Err(err) => log::warn!("{url} not deleted after a move to another program: {err}"),
             }
@@ -379,6 +382,10 @@ impl Download {
     fn start(source: &Source) -> Self {
         let (tx, pieces) = flume::bounded::<Piece>(4);
         let stop = Arc::new(AtomicBool::new(false));
+        let phone = source.listing.items[source.index]
+            .phone
+            .as_ref()
+            .map(|(_, object)| object.clone());
         let (remotes, url, halt) = (
             Arc::clone(&source.remotes),
             source.url.clone(),
@@ -389,7 +396,7 @@ impl Download {
         crate::platform::spawn_thread("remote-stream", move || {
             let mut pipe = Pipe(tx.clone());
             let piece = remotes
-                .download_to(&url, &mut pipe, &Halt(halt))
+                .download_listed(&url, phone.as_ref(), &mut pipe, &Halt(halt))
                 .map(|()| None);
             let _ = tx.send(piece);
         });
@@ -438,6 +445,8 @@ impl Drop for Download {
 #[derive(Default)]
 struct Position {
     pos: u64,
+    /// Bytes delivered contiguously from offset zero, excluding forward seeks.
+    read_through: u64,
     download: Option<Download>,
 }
 
@@ -449,6 +458,7 @@ impl Position {
             self.download = None;
         }
         let download = self.download.get_or_insert_with(|| Download::start(source));
+        let start = self.pos;
         let mut filled = 0;
         while filled < out.len() {
             if download.at == download.piece.len() {
@@ -479,7 +489,14 @@ impl Position {
             // shows on the next read).
             let _ = download.fill();
         }
+        if start <= self.read_through {
+            self.read_through = self.read_through.max(self.pos);
+        }
         if download.ended
+            && self.read_through == download.offset
+            && source
+                .size
+                .is_none_or(|size| size == 0 || size == download.offset)
             && download.at == download.piece.len()
             && !source.listing.was_read(source.index)
         {
@@ -1095,12 +1112,14 @@ mod tests {
         let items = [
             VirtualItem {
                 rel: "DCIM".into(),
+                phone: None,
                 url: None,
                 size: None,
                 modified: Some(time),
             },
             VirtualItem {
                 rel: r"DCIM\a.jpg".into(),
+                phone: None,
                 url: Some(file),
                 size: Some(5_000_000_000),
                 modified: None,
@@ -1210,6 +1229,16 @@ mod tests {
             let hr = unsafe { stream.Read(head.as_mut_ptr().cast(), 4, Some(&raw mut got)) };
             assert_eq!((hr, got, &head), (S_OK, 4, b"jpeg"));
             assert!(!listing.was_read(photo), "not all of it yet");
+            // SAFETY: seek within the stream, without an output pointer.
+            unsafe { stream.Seek(-1, STREAM_SEEK_END, None) }.unwrap();
+            // SAFETY: the same four-byte buffer and a valid count pointer.
+            unsafe { stream.Read(head.as_mut_ptr().cast(), 4, Some(&raw mut got)) }
+                .ok()
+                .unwrap();
+            assert!(
+                !listing.was_read(photo),
+                "seeking to the end skipped part of the file"
+            );
             // SAFETY: plain call; no out parameter.
             unsafe { stream.Seek(0, STREAM_SEEK_SET, None) }.unwrap();
             let mut all = [0u8; 64];

@@ -419,6 +419,65 @@ impl Portable for CountingPhone {
     }
 }
 
+#[test]
+fn copies_local_folders_to_a_phone_and_moves_them_between_phone_folders() {
+    use arke_core::remote::RemoteUrl;
+    use arke_remote::testing_mtp::{FakeDevices, Node};
+
+    let phone = Arc::new(FakeDevices::default());
+    phone.plug(
+        "phone",
+        "Phone",
+        Node::folder([("Internal", Node::folder([("Download", Node::folder([]))]))]),
+    );
+    let (cache, _cache) = temp_dir("mtp-write-cache");
+    let (source, _source) = temp_dir("mtp-write-source");
+    let folder = source.join("Example");
+    std::fs::create_dir(&folder).unwrap();
+    std::fs::write(folder.join("notes.txt"), b"hello MTP").unwrap();
+
+    let remotes = crate::remote_shell::test_remotes_with(phone, cache);
+    let shell =
+        crate::remote_shell::RemoteShell::new(Arc::new(FakeShell::default()), Arc::clone(&remotes));
+    let storage = RemoteUrl::from_path(Path::new("mtp://phone/Internal")).unwrap();
+    let copy = FileOp::Copy {
+        sources: vec![folder],
+        dest: storage.to_path(),
+    };
+    shell.file_op(&copy, None).unwrap();
+    shell.file_op(&copy, None).unwrap();
+    let original = storage.join("Example");
+    let copy_with_suffix = storage.join("Example (2)/notes.txt");
+    assert_eq!(remotes.read(&copy_with_suffix, 32).unwrap(), b"hello MTP");
+    let into_itself = FileOp::Move {
+        sources: vec![original.to_path()],
+        dest: original.to_path(),
+    };
+    assert!(shell.file_op(&into_itself, None).is_err());
+
+    let downloads = storage.join("Download");
+    shell
+        .file_op(
+            &FileOp::Move {
+                sources: vec![original.to_path()],
+                dest: downloads.to_path(),
+            },
+            None,
+        )
+        .unwrap();
+    assert!(matches!(
+        remotes.stat(&original),
+        Err(arke_remote::RemoteError::NotFound)
+    ));
+    assert_eq!(
+        remotes
+            .read(&downloads.join("Example/notes.txt"), 32)
+            .unwrap(),
+        b"hello MTP"
+    );
+    assert_eq!(remotes.read(&copy_with_suffix, 32).unwrap(), b"hello MTP");
+}
+
 /// Copying a phone's folder puts it on the clipboard (as virtual files, for other programs)
 /// without reading a byte from the phone or staging anything (#529); pasting it in Arke copies
 /// the originals straight from the phone, with progress in bytes.

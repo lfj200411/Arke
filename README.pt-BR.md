@@ -154,7 +154,8 @@ O Arke foi destaque no [boletim semanal de tecnologia de Ruan Yifeng, edição 4
 - OneDrive e outras pastas na nuvem com status de sincronização. As visualizações nunca baixam
   arquivos que existem apenas online.
 - Celulares e outros dispositivos conectados por USB aparecem em Este Computador: navegue por eles,
-  abra arquivos e copie-os para o PC (por enquanto só leitura, então nada muda no dispositivo).
+  abra arquivos e copie-os para o PC. No modo Transferência de arquivos do Android, também é possível copiar
+  para o armazenamento gravável, criar arquivos e pastas, renomear e excluir permanentemente.
 - Arquivos compactados: visualize e extraia zip e 7z (também com senha), tar (.gz, .xz, .bz2, .zst) e RAR, compacte em
   zip. RAR e os tars xz / bzip2 / zstd usam a libarchive incluída no Windows (melhor no Windows 11
   23H2 e posterior).

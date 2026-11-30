@@ -8,31 +8,40 @@
 //! stuck device doesn't hang the caller.
 
 use std::collections::HashMap;
-use std::io::Write;
-use std::time::{Duration, SystemTime};
+use std::io::{self, Read, Write};
+use std::time::{Duration, Instant, SystemTime};
 
 use arke_core::wide;
 use windows::Win32::Devices::PortableDevices::{
     E_WPD_DEVICE_NOT_OPEN, IPortableDevice, IPortableDeviceContent, IPortableDeviceKeyCollection,
-    IPortableDeviceManager, IPortableDeviceProperties, IPortableDeviceValues, PortableDeviceFTM,
-    PortableDeviceKeyCollection, PortableDeviceManager, PortableDeviceValues, WPD_CLIENT_NAME,
-    WPD_CONTENT_TYPE_FOLDER, WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_DEVICE_OBJECT_ID,
+    IPortableDeviceManager, IPortableDevicePropVariantCollection, IPortableDeviceProperties,
+    IPortableDeviceValues, PORTABLE_DEVICE_DELETE_NO_RECURSION, PortableDeviceFTM,
+    PortableDeviceKeyCollection, PortableDeviceManager, PortableDevicePropVariantCollection,
+    PortableDeviceValues, WPD_CLIENT_DESIRED_ACCESS, WPD_CLIENT_NAME, WPD_CONTENT_TYPE_FOLDER,
+    WPD_CONTENT_TYPE_FUNCTIONAL_OBJECT, WPD_CONTENT_TYPE_GENERIC_FILE, WPD_DEVICE_OBJECT_ID,
     WPD_FUNCTIONAL_CATEGORY_STORAGE, WPD_FUNCTIONAL_OBJECT_CATEGORY, WPD_OBJECT_CONTENT_TYPE,
-    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME, WPD_OBJECT_SIZE,
-    WPD_RESOURCE_DEFAULT,
+    WPD_OBJECT_DATE_MODIFIED, WPD_OBJECT_FORMAT, WPD_OBJECT_FORMAT_PROPERTIES_ONLY,
+    WPD_OBJECT_FORMAT_UNSPECIFIED, WPD_OBJECT_NAME, WPD_OBJECT_ORIGINAL_FILE_NAME,
+    WPD_OBJECT_PARENT_ID, WPD_OBJECT_SIZE, WPD_RESOURCE_DEFAULT,
 };
-use windows::Win32::Foundation::{E_ACCESSDENIED, FILETIME, PROPERTYKEY, SYSTEMTIME};
-use windows::Win32::System::Com::StructuredStorage::PropVariantClear;
+use windows::Win32::Foundation::{
+    E_ACCESSDENIED, ERROR_ALREADY_EXISTS, ERROR_DISK_FULL, ERROR_FILE_EXISTS, ERROR_WRITE_PROTECT,
+    FILETIME, GENERIC_READ, PROPERTYKEY, SYSTEMTIME,
+};
+use windows::Win32::System::Com::StructuredStorage::{PROPVARIANT, PropVariantClear};
 use windows::Win32::System::Com::{
     CLSCTX_INPROC_SERVER, COINIT_MULTITHREADED, CoCreateInstance, CoInitializeEx, CoTaskMemFree,
-    IStream, STGM_READ,
+    IStream, STGC_DEFAULT, STGM_READ,
 };
-use windows::Win32::System::Variant::VT_DATE;
+use windows::Win32::System::Variant::{VT_DATE, VT_ERROR};
 use windows::core::{GUID, HRESULT, PCWSTR, PWSTR};
 
 use crate::error::{RemoteError, RemoteResult};
 use crate::hub::TransferSink;
-use crate::mtp::{Device, DeviceInfo, Object, Portable, device_key, is_portable, segments};
+use crate::mtp::{
+    Device, DeviceInfo, Object, ObjectId, Portable, device_key, is_portable, object_location,
+    segments,
+};
 
 /// One request to a device (listing a big folder over MTP can take a while).
 const STEP_TIMEOUT: Duration = Duration::from_secs(60);
@@ -42,15 +51,89 @@ const CHUNK_TIMEOUT: Duration = Duration::from_secs(30);
 const BATCH: usize = 64;
 
 /// Devices that went away: unplugged, or the phone left "File transfer".
-const GONE: [HRESULT; 4] = [
+const GONE: [HRESULT; 5] = [
     E_WPD_DEVICE_NOT_OPEN,
     // ERROR_DEVICE_NOT_CONNECTED, ERROR_GEN_FAILURE, ERROR_NOT_FOUND
     HRESULT(0x8007_048F_u32.cast_signed()),
     HRESULT(0x8007_001F_u32.cast_signed()),
     HRESULT(0x8007_0490_u32.cast_signed()),
+    // MTP NoValidObjectInfo: after an interrupted data phase the session needs reopening.
+    HRESULT(0x8004_2015_u32.cast_signed()),
 ];
 
 type Job = Box<dyn FnOnce(&mut State) + Send>;
+
+enum UploadEvent {
+    Chunk(usize),
+    Commit,
+    Finished(RemoteResult<()>),
+}
+
+fn feed_upload(
+    requests: &flume::Receiver<UploadEvent>,
+    chunks: &flume::Sender<Vec<u8>>,
+    reader: &mut dyn Read,
+    sink: &dyn TransferSink,
+) -> RemoteResult<()> {
+    let mut last = 0;
+    let mut timeout = STEP_TIMEOUT;
+    loop {
+        // Each request acknowledges the previous chunk.
+        match wait_for_device(requests, sink, timeout)? {
+            UploadEvent::Chunk(size) => {
+                timeout = CHUNK_TIMEOUT;
+                sink.add_bytes(last);
+                if sink.cancelled() {
+                    return Err(RemoteError::Cancelled);
+                }
+                let mut buf = vec![0; size];
+                reader.read_exact(&mut buf)?;
+                if sink.cancelled() {
+                    return Err(RemoteError::Cancelled);
+                }
+                chunks.send(buf).map_err(|_closed| RemoteError::Timeout)?;
+                last = size as u64;
+            }
+            UploadEvent::Commit => {
+                sink.add_bytes(last);
+                if sink.cancelled() {
+                    return Err(RemoteError::Cancelled);
+                }
+                chunks
+                    .send(Vec::new())
+                    .map_err(|_closed| RemoteError::DeviceGone)?;
+                // The driver owns the commit now. Only its result can confirm the upload.
+                return match requests.recv_timeout(STEP_TIMEOUT) {
+                    Ok(UploadEvent::Finished(result)) => result,
+                    _ => Err(RemoteError::CommitUnknown),
+                };
+            }
+            UploadEvent::Finished(result) => return result,
+        }
+    }
+}
+
+fn wait_for_device<T>(
+    receiver: &flume::Receiver<T>,
+    sink: &dyn TransferSink,
+    timeout: Duration,
+) -> RemoteResult<T> {
+    let deadline = Instant::now() + timeout;
+    loop {
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let remaining = deadline.saturating_duration_since(Instant::now());
+        if remaining.is_zero() {
+            return Err(RemoteError::Timeout);
+        }
+        match receiver.recv_timeout(remaining.min(Duration::from_millis(100))) {
+            Ok(value) => return Ok(value),
+            Err(flume::RecvTimeoutError::Timeout) => {}
+            Err(flume::RecvTimeoutError::Disconnected) => return Err(RemoteError::DeviceGone),
+        }
+    }
+}
 
 /// The WPD backend; cheap to share, the work happens on its thread.
 pub struct Wpd {
@@ -81,6 +164,61 @@ impl Wpd {
         Self { jobs }
     }
 
+    fn read_stream(
+        &self,
+        device: &str,
+        path: &str,
+        object: Option<&Object>,
+        out: &mut dyn Write,
+        max: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<u64> {
+        // The WPD thread reads and hands chunks over; dropping the receiver (cancel, timeout)
+        // stops it at its next chunk.
+        let (tx, rx) = flume::bounded::<RemoteResult<Vec<u8>>>(4);
+        let (device, path) = (device.to_owned(), path.to_owned());
+        let expected = object.cloned();
+        let sent = self.jobs.send(Box::new(move |state| {
+            let streamed = state.on(&device, |open| {
+                let id = if let Some(object) = expected {
+                    if open.session != object.id.session
+                        || !open
+                            .child(&object.id.value)?
+                            .is_some_and(|current| object.matches(&current.object))
+                    {
+                        return Err(RemoteError::SourceChanged);
+                    }
+                    object.id.value
+                } else {
+                    open.resolve(&path)?
+                };
+                open.stream(&id, max, &mut |chunk| tx.send(Ok(chunk)).is_ok())
+            });
+            if let Err(err) = streamed {
+                let _ = tx.send(Err(err));
+            }
+        }));
+        if sent.is_err() {
+            return Err(RemoteError::DeviceGone);
+        }
+        let mut copied = 0u64;
+        loop {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
+            }
+            match rx.recv_timeout(CHUNK_TIMEOUT) {
+                Ok(Ok(chunk)) => {
+                    out.write_all(&chunk)?;
+                    copied += chunk.len() as u64;
+                    sink.add_bytes(chunk.len() as u64);
+                }
+                Ok(Err(err)) => return Err(err),
+                Err(flume::RecvTimeoutError::Disconnected) => return Ok(copied),
+                Err(flume::RecvTimeoutError::Timeout) => return Err(RemoteError::Timeout),
+            }
+        }
+    }
+
     /// Runs `job` on the WPD thread and waits for it, [`STEP_TIMEOUT`] at most.
     fn run<T: Send + 'static>(
         &self,
@@ -88,7 +226,9 @@ impl Wpd {
     ) -> RemoteResult<T> {
         let (tx, rx) = flume::bounded(1);
         let sent = self.jobs.send(Box::new(move |state| {
-            let _ = tx.send(job(state));
+            if !tx.is_disconnected() {
+                let _ = tx.send(job(state));
+            }
         }));
         if sent.is_err() {
             // The WPD thread couldn't start.
@@ -134,6 +274,10 @@ impl Portable for Wpd {
                 let names = segments(&path);
                 let Some((name, parent)) = names.split_last() else {
                     return Ok(Object {
+                        id: ObjectId {
+                            session: open.session,
+                            value: open.ids["/"].clone(),
+                        },
                         name: String::new(),
                         is_folder: true,
                         size: 0,
@@ -159,36 +303,119 @@ impl Portable for Wpd {
         max: u64,
         sink: &dyn TransferSink,
     ) -> RemoteResult<u64> {
-        // The WPD thread reads and hands chunks over; dropping the receiver (cancel, timeout)
-        // stops it at its next chunk.
-        let (tx, rx) = flume::bounded::<RemoteResult<Vec<u8>>>(4);
-        let (device, path) = (device.to_owned(), path.to_owned());
-        let sent = self.jobs.send(Box::new(move |state| {
-            let streamed = state.on(&device, |open| {
-                let id = open.resolve(&path)?;
-                open.stream(&id, max, &mut |chunk| tx.send(Ok(chunk)).is_ok())
-            });
-            if let Err(err) = streamed {
-                let _ = tx.send(Err(err));
-            }
-        }));
-        if sent.is_err() {
-            return Err(RemoteError::DeviceGone);
-        }
-        let mut copied = 0u64;
-        loop {
-            if sink.cancelled() {
-                return Err(RemoteError::Cancelled);
-            }
-            match rx.recv_timeout(CHUNK_TIMEOUT) {
-                Ok(Ok(chunk)) => {
-                    out.write_all(&chunk)?;
-                    copied += chunk.len() as u64;
-                    sink.add_bytes(chunk.len() as u64);
+        self.read_stream(device, path, None, out, max, sink)
+    }
+
+    fn read_object(
+        &self,
+        device: &str,
+        path: &str,
+        object: &Object,
+        out: &mut dyn Write,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<u64> {
+        self.read_stream(device, path, Some(object), out, u64::MAX, sink)
+    }
+
+    fn remove_copied(&self, device: &str, path: &str, object: &Object) -> RemoteResult<()> {
+        let (device, path, expected) = (device.to_owned(), path.to_owned(), object.clone());
+        self.run(move |state| {
+            state.on(&device, |open| {
+                let (parent, name) = object_location(&path)?;
+                let (_, children) = open.writable_children(parent)?;
+                let item = named_child(&children, name)?;
+                if !expected.matches(&item.object) {
+                    return Err(RemoteError::SourceChanged);
                 }
-                Ok(Err(err)) => return Err(err),
-                Err(flume::RecvTimeoutError::Disconnected) => return Ok(copied),
-                Err(flume::RecvTimeoutError::Timeout) => return Err(RemoteError::Timeout),
+                // Preserve children added since the original listing, even if the driver ignores the flag.
+                if expected.is_folder && !open.children(&item.id, &path)?.is_empty() {
+                    return Err(RemoteError::SourceChanged);
+                }
+                open.delete_object(&item.id)?;
+                open.forget(&path);
+                Ok(())
+            })
+        })
+    }
+
+    fn mkdir(&self, device: &str, path: &str) -> RemoteResult<()> {
+        let (device, path) = (device.to_owned(), path.to_owned());
+        self.run(move |state| state.on(&device, |open| open.mkdir(&path)))
+    }
+
+    fn upload(
+        &self,
+        device: &str,
+        path: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let (events, requests) = flume::bounded(1);
+        let (chunks, input) = flume::bounded(1);
+        let (device, path) = (device.to_owned(), path.to_owned());
+        self.jobs
+            .send(Box::new(move |state| {
+                if events.is_disconnected() {
+                    return;
+                }
+                let result = state.on(&device, |open| {
+                    open.upload(&path, len, |event| {
+                        events
+                            .send(event)
+                            .map_err(|_closed| RemoteError::Cancelled)?;
+                        input.recv_timeout(CHUNK_TIMEOUT).map_err(|err| match err {
+                            flume::RecvTimeoutError::Disconnected => RemoteError::Cancelled,
+                            flume::RecvTimeoutError::Timeout => RemoteError::Timeout,
+                        })
+                    })
+                });
+                if matches!(result, Err(RemoteError::Cancelled | RemoteError::Timeout)) {
+                    // Reverting an MTP data stream can invalidate the driver's current session.
+                    state.open.remove(&device);
+                }
+                let _ = events.send(UploadEvent::Finished(result));
+            }))
+            .map_err(|_closed| RemoteError::DeviceGone)?;
+
+        feed_upload(&requests, &chunks, reader, sink)
+    }
+
+    fn try_move(&self, device: &str, from: &str, to: &str, source: &Object) -> RemoteResult<bool> {
+        let (device, from, to, source) = (
+            device.to_owned(),
+            from.to_owned(),
+            to.to_owned(),
+            source.clone(),
+        );
+        self.run(move |state| state.on(&device, |open| open.try_move(&from, &to, &source)))
+    }
+
+    fn rename(&self, device: &str, from: &str, to: &str) -> RemoteResult<()> {
+        let (device, from, to) = (device.to_owned(), from.to_owned(), to.to_owned());
+        self.run(move |state| state.on(&device, |open| open.rename(&from, &to)))
+    }
+
+    fn delete(&self, device: &str, path: &str, sink: &dyn TransferSink) -> RemoteResult<()> {
+        let (events, updates) = flume::bounded(1);
+        let (device, path) = (device.to_owned(), path.to_owned());
+        self.jobs
+            .send(Box::new(move |state| {
+                let active = || match events.try_send(None) {
+                    Ok(()) | Err(flume::TrySendError::Full(_)) => Ok(()),
+                    Err(flume::TrySendError::Disconnected(_)) => Err(RemoteError::Cancelled),
+                };
+                let result =
+                    active().and_then(|()| state.on(&device, |open| open.delete(&path, active)));
+                let _ = events.send(Some(result));
+            }))
+            .map_err(|_closed| RemoteError::DeviceGone)?;
+        loop {
+            if let Some(result) = wait_for_device(&updates, sink, STEP_TIMEOUT)? {
+                return result;
             }
         }
     }
@@ -307,16 +534,19 @@ struct Child {
 
 /// An opened device.
 struct Open {
+    session: u64,
     device: IPortableDevice,
     content: IPortableDeviceContent,
     properties: IPortableDeviceProperties,
     keys: IPortableDeviceKeyCollection,
+    read_only: bool,
     /// Object ids by path, learnt while listing.
     ids: HashMap<String, String>,
 }
 
 impl Open {
     fn new(pnp_id: &str) -> RemoteResult<Self> {
+        use std::hash::{BuildHasher as _, RandomState};
         let id = wide(pnp_id);
         // SAFETY: plain COM activation on the WPD thread.
         let device: IPortableDevice =
@@ -330,7 +560,19 @@ impl Open {
         unsafe { client.SetStringValue(&WPD_CLIENT_NAME, windows::core::w!("Arke")) }
             .map_err(wpd_error)?;
         // SAFETY: a COM call on the WPD thread; id is NUL-terminated and outlives it.
-        unsafe { device.Open(PCWSTR(id.as_ptr()), &client) }.map_err(wpd_error)?;
+        let opened = unsafe { device.Open(PCWSTR(id.as_ptr()), &client) };
+        let read_only = opened
+            .as_ref()
+            .is_err_and(|err| err.code() == E_ACCESSDENIED);
+        if read_only {
+            // SAFETY: the client values are on this thread and the key is static.
+            unsafe { client.SetUnsignedIntegerValue(&WPD_CLIENT_DESIRED_ACCESS, GENERIC_READ.0) }
+                .map_err(wpd_error)?;
+            // SAFETY: a COM call on the WPD thread with a NUL-terminated device id.
+            unsafe { device.Open(PCWSTR(id.as_ptr()), &client) }.map_err(wpd_error)?;
+        } else {
+            opened.map_err(wpd_error)?;
+        }
         // SAFETY: a COM call on the WPD thread.
         let content = unsafe { device.Content() }.map_err(wpd_error)?;
         // SAFETY: a COM call on the WPD thread.
@@ -354,10 +596,12 @@ impl Open {
         let root = unsafe { WPD_DEVICE_OBJECT_ID.to_string() }.unwrap_or_default();
         log::info!("portable device opened");
         Ok(Self {
+            session: RandomState::new().hash_one(pnp_id),
             device,
             content,
             properties,
             keys,
+            read_only,
             ids: HashMap::from([("/".to_owned(), root)]),
         })
     }
@@ -413,14 +657,31 @@ impl Open {
             let Some(child) = self.child(&id)? else {
                 continue;
             };
-            let full = if path == "/" {
-                format!("/{}", child.object.name)
-            } else {
-                format!("{path}/{}", child.object.name)
-            };
-            // Two objects of one name (MTP allows it): the first one is the one shown.
-            self.ids.entry(full).or_insert_with(|| child.id.clone());
             out.push(child);
+        }
+        // Replace the immediate listing and evict descendants of removed or replaced folders.
+        let prefix = format!("{}/", path.trim_end_matches('/'));
+        let mut listed = HashMap::new();
+        for child in &out {
+            listed
+                .entry(child.object.name.as_str())
+                .or_insert(&child.id);
+        }
+        let mut changed = Vec::new();
+        for (cached, old) in &self.ids {
+            if let Some(name) = cached.strip_prefix(&prefix)
+                && !name.is_empty()
+                && !name.contains('/')
+                && listed.get(name).copied() != Some(old)
+            {
+                changed.push(cached.clone());
+            }
+        }
+        for path in changed {
+            self.forget(&path);
+        }
+        for (name, id) in listed {
+            self.ids.insert(format!("{prefix}{name}"), id.clone());
         }
         Ok(out)
     }
@@ -482,6 +743,10 @@ impl Open {
         Ok(Some(Child {
             id: id.to_owned(),
             object: Object {
+                id: ObjectId {
+                    session: self.session,
+                    value: id.to_owned(),
+                },
                 name,
                 is_folder,
                 size,
@@ -489,6 +754,247 @@ impl Open {
             },
             storage,
         }))
+    }
+
+    /// Resolve a write from the device's current listings, without trusting cached object ids.
+    fn writable_children(&mut self, parent: &str) -> RemoteResult<(String, Vec<Child>)> {
+        if self.read_only {
+            return Err(RemoteError::ReadOnly);
+        }
+        let mut at = String::new();
+        let mut id = self.ids["/"].clone();
+        for name in segments(parent) {
+            let children = self.children(&id, if at.is_empty() { "/" } else { &at })?;
+            let folder = named_child(&children, name)?;
+            if !folder.object.is_folder || (at.is_empty() && !folder.storage) {
+                return Err(RemoteError::NotFound);
+            }
+            id.clone_from(&folder.id);
+            at.push('/');
+            at.push_str(name);
+        }
+        let children = self.children(&id, parent)?;
+        Ok((id, children))
+    }
+
+    fn forget(&mut self, path: &str) {
+        self.ids.retain(|cached, _| {
+            cached != path
+                && !cached
+                    .strip_prefix(path)
+                    .is_some_and(|tail| tail.starts_with('/'))
+        });
+    }
+
+    fn mkdir(&mut self, path: &str) -> RemoteResult<()> {
+        let (parent, name) = object_location(path)?;
+        let (parent, children) = self.writable_children(parent)?;
+        require_free_name(&children, name, None)?;
+        let params = object_values(&parent, name, None)?;
+        let mut id = PWSTR::null();
+        // SAFETY: the parameters and output pointer are valid on the WPD thread.
+        let result = unsafe {
+            self.content
+                .CreateObjectWithPropertiesOnly(&params, &raw mut id)
+        };
+        // SAFETY: WPD returns the id in a CoTaskMemAlloc allocation, or leaves it null.
+        unsafe { CoTaskMemFree(Some(id.0.cast_const().cast())) };
+        result.map_err(wpd_write_error)?;
+        self.forget(path);
+        Ok(())
+    }
+
+    fn upload(
+        &mut self,
+        path: &str,
+        len: u64,
+        mut request: impl FnMut(UploadEvent) -> RemoteResult<Vec<u8>>,
+    ) -> RemoteResult<()> {
+        let (parent, name) = object_location(path)?;
+        let (parent, children) = self.writable_children(parent)?;
+        require_free_name(&children, name, None)?;
+        // Read before opening a device transaction so a missing or unreadable source does not
+        // start one. Subsequent chunks use the device's preferred buffer size.
+        let first = request(UploadEvent::Chunk(
+            usize::try_from(len.min(64 * 1024)).unwrap_or_default(),
+        ))?;
+        let params = object_values(&parent, name, Some(len))?;
+        let mut stream: Option<IStream> = None;
+        let mut optimal = 0;
+        // SAFETY: the parameters and outputs are valid; the optional cookie is not needed.
+        unsafe {
+            self.content.CreateObjectWithPropertiesAndData(
+                &params,
+                &raw mut stream,
+                &raw mut optimal,
+                std::ptr::null_mut(),
+            )
+        }
+        .map_err(wpd_write_error)?;
+        let stream = stream.ok_or_else(|| io::Error::from(io::ErrorKind::WriteZero))?;
+        let size = (optimal as usize).clamp(64 * 1024, 1024 * 1024);
+        let result = (|| {
+            write_chunk(&stream, &first)?;
+            let mut left = len - first.len() as u64;
+            while left > 0 {
+                let chunk = request(UploadEvent::Chunk(
+                    size.min(usize::try_from(left).unwrap_or(size)),
+                ))?;
+                write_chunk(&stream, &chunk)?;
+                left -= chunk.len() as u64;
+            }
+            request(UploadEvent::Commit)?;
+            // SAFETY: the stream is open on the WPD thread and has received all advertised data.
+            unsafe { stream.Commit(STGC_DEFAULT) }.map_err(wpd_write_error)
+        })();
+        if result.is_err() {
+            // SAFETY: the stream can drop the pending object and its data on this thread.
+            let _ = unsafe { stream.Revert() };
+        }
+        self.forget(path);
+        result
+    }
+
+    fn supports_move(&self) -> windows::core::Result<bool> {
+        use windows::Win32::Devices::PortableDevices::WPD_COMMAND_OBJECT_MANAGEMENT_MOVE_OBJECTS;
+        // SAFETY: the device is open on this COM thread.
+        let caps = unsafe { self.device.Capabilities() }?;
+        // SAFETY: caps belongs to the device on this thread.
+        let commands = unsafe { caps.GetSupportedCommands() }?;
+        let mut count = 0;
+        // SAFETY: count is a valid output pointer.
+        unsafe { commands.GetCount(&raw mut count) }?;
+        for i in 0..count {
+            let mut key = PROPERTYKEY::default();
+            // SAFETY: i is within the collection, and key is a valid output.
+            unsafe { commands.GetAt(i, &raw mut key) }?;
+            if key == WPD_COMMAND_OBJECT_MANAGEMENT_MOVE_OBJECTS {
+                return Ok(true);
+            }
+        }
+        Ok(false)
+    }
+
+    fn try_move(&mut self, from: &str, to: &str, source: &Object) -> RemoteResult<bool> {
+        let supported = match self.supports_move() {
+            // Capability discovery itself is optional on older drivers.
+            Err(err) if move_unsupported(err.code()) => false,
+            result => result.map_err(wpd_error)?,
+        };
+        if !supported {
+            return Ok(false);
+        }
+        let (parent, name) = object_location(from)?;
+        let (dest, new_name) = object_location(to)?;
+        let (_, children) = self.writable_children(parent)?;
+        let item = named_child(&children, name)?;
+        if !source.matches(&item.object) {
+            return Err(RemoteError::SourceChanged);
+        }
+        let (folder, children) = self.writable_children(dest)?;
+        require_free_name(&children, new_name, None)?;
+        let ids = object_ids(&item.id)?;
+        let folder = wide(&folder);
+        let mut results = None;
+        // SAFETY: the IDs, destination string and results pointer outlive the call.
+        let result = unsafe {
+            self.content
+                .Move(&ids, PCWSTR(folder.as_ptr()), &raw mut results)
+        };
+        self.forget(from);
+        self.forget(to);
+        if let Err(err) = result {
+            if move_unsupported(err.code()) {
+                return Ok(false);
+            }
+            return Err(wpd_write_error(err));
+        }
+        object_result(results)?;
+        Ok(true)
+    }
+
+    fn rename(&mut self, from: &str, to: &str) -> RemoteResult<()> {
+        let (parent, name) = object_location(from)?;
+        let (to_parent, new_name) = object_location(to)?;
+        if parent != to_parent {
+            return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+        }
+        let (_, children) = self.writable_children(parent)?;
+        let item = named_child(&children, name)?;
+        if name == new_name {
+            return Ok(());
+        }
+        require_free_name(&children, new_name, Some(&item.id))?;
+
+        let params = values()?;
+        set_text(&params, &WPD_OBJECT_ORIGINAL_FILE_NAME, new_name)?;
+        set_text(&params, &WPD_OBJECT_NAME, new_name)?;
+        let id = wide(&item.id);
+        // SAFETY: the id is NUL-terminated and the parameters are valid on this thread.
+        let results = unsafe { self.properties.SetValues(PCWSTR(id.as_ptr()), &params) }
+            .map_err(wpd_write_error)?;
+        self.forget(from);
+        self.forget(to);
+        // Drivers may accept one of the two name properties. Verify the visible name changed.
+        if self
+            .child(&item.id)?
+            .is_some_and(|o| o.object.name == new_name)
+        {
+            return Ok(());
+        }
+        // SAFETY: the result collection and property key are valid on this thread.
+        let original = unsafe { results.GetErrorValue(&WPD_OBJECT_ORIGINAL_FILE_NAME) };
+        // SAFETY: the result collection and property key are valid on this thread.
+        let display = unsafe { results.GetErrorValue(&WPD_OBJECT_NAME) };
+        Err([original, display]
+            .into_iter()
+            .find_map(|r| r.and_then(HRESULT::ok).err())
+            .map_or_else(
+                || io::Error::from(io::ErrorKind::Unsupported).into(),
+                wpd_write_error,
+            ))
+    }
+
+    fn delete(&mut self, path: &str, active: impl Fn() -> RemoteResult<()>) -> RemoteResult<()> {
+        let (parent, name) = object_location(path)?;
+        let (_, children) = self.writable_children(parent)?;
+        let item = named_child(&children, name)?;
+        // Some devices lack recursive delete. Use object ids throughout so even children with
+        // duplicate names are removed only within the selected folder.
+        let mut pending = vec![(item.id.clone(), path.to_owned(), item.object.is_folder)];
+        while let Some((id, path, descend)) = pending.pop() {
+            active()?;
+            if descend {
+                let children = self.children(&id, &path)?;
+                pending.push((id, path.clone(), false));
+                pending.extend(children.into_iter().map(|child| {
+                    (
+                        child.id,
+                        format!("{path}/{}", child.object.name),
+                        child.object.is_folder,
+                    )
+                }));
+            } else {
+                self.delete_object(&id)?;
+                self.forget(&path);
+            }
+        }
+        Ok(())
+    }
+
+    fn delete_object(&self, id: &str) -> RemoteResult<()> {
+        let ids = object_ids(id)?;
+        let mut results = None;
+        // SAFETY: the ids and results out pointer are valid on the WPD thread.
+        unsafe {
+            self.content.Delete(
+                PORTABLE_DEVICE_DELETE_NO_RECURSION.0.cast_unsigned(),
+                &ids,
+                &raw mut results,
+            )
+        }
+        .map_err(wpd_write_error)
+        .and_then(|()| object_result(results))
     }
 
     /// Reads the object `id` and hands it to `chunk` piece by piece, at most `max` bytes; stops
@@ -548,6 +1054,149 @@ impl Drop for Open {
     }
 }
 
+fn named_child<'a>(children: &'a [Child], name: &str) -> RemoteResult<&'a Child> {
+    let mut matches = children.iter().filter(|child| child.object.name == name);
+    let child = matches.next().ok_or(RemoteError::NotFound)?;
+    if matches.next().is_some() {
+        return Err(RemoteError::Exists);
+    }
+    Ok(child)
+}
+
+fn require_free_name(children: &[Child], name: &str, except: Option<&str>) -> RemoteResult<()> {
+    let name = name.to_lowercase();
+    if children
+        .iter()
+        .any(|child| Some(child.id.as_str()) != except && child.object.name.to_lowercase() == name)
+    {
+        return Err(RemoteError::Exists);
+    }
+    Ok(())
+}
+
+fn values() -> RemoteResult<IPortableDeviceValues> {
+    // SAFETY: plain COM activation on the WPD thread.
+    unsafe { CoCreateInstance(&PortableDeviceValues, None, CLSCTX_INPROC_SERVER) }
+        .map_err(wpd_write_error)
+}
+
+fn set_text(values: &IPortableDeviceValues, key: &PROPERTYKEY, value: &str) -> RemoteResult<()> {
+    let value = wide(value);
+    // SAFETY: the key and the NUL-terminated value outlive the COM call.
+    unsafe { values.SetStringValue(key, PCWSTR(value.as_ptr())) }.map_err(wpd_write_error)
+}
+
+fn object_values(
+    parent: &str,
+    name: &str,
+    len: Option<u64>,
+) -> RemoteResult<IPortableDeviceValues> {
+    let values = values()?;
+    set_text(&values, &WPD_OBJECT_PARENT_ID, parent)?;
+    set_text(&values, &WPD_OBJECT_NAME, name)?;
+    set_text(&values, &WPD_OBJECT_ORIGINAL_FILE_NAME, name)?;
+    let (kind, format) = if let Some(len) = len {
+        // SAFETY: a COM call on the WPD thread; the key is static.
+        unsafe { values.SetUnsignedLargeIntegerValue(&WPD_OBJECT_SIZE, len) }
+            .map_err(wpd_write_error)?;
+        (WPD_CONTENT_TYPE_GENERIC_FILE, WPD_OBJECT_FORMAT_UNSPECIFIED)
+    } else {
+        (WPD_CONTENT_TYPE_FOLDER, WPD_OBJECT_FORMAT_PROPERTIES_ONLY)
+    };
+    // SAFETY: both the key and the GUID outlive the COM call.
+    unsafe { values.SetGuidValue(&WPD_OBJECT_CONTENT_TYPE, &raw const kind) }
+        .map_err(wpd_write_error)?;
+    // SAFETY: both the key and the GUID outlive the COM call.
+    unsafe { values.SetGuidValue(&WPD_OBJECT_FORMAT, &raw const format) }
+        .map_err(wpd_write_error)?;
+    Ok(values)
+}
+
+fn object_ids(id: &str) -> RemoteResult<IPortableDevicePropVariantCollection> {
+    // SAFETY: plain COM activation on the WPD thread.
+    let ids: IPortableDevicePropVariantCollection = unsafe {
+        CoCreateInstance(
+            &PortableDevicePropVariantCollection,
+            None,
+            CLSCTX_INPROC_SERVER,
+        )
+    }
+    .map_err(wpd_write_error)?;
+    let values = values()?;
+    set_text(&values, &WPD_OBJECT_PARENT_ID, id)?;
+    // SAFETY: GetValue returns a COM-owned copy of the initialized string variant.
+    let mut value = unsafe { values.GetValue(&WPD_OBJECT_PARENT_ID) }.map_err(wpd_write_error)?;
+    // SAFETY: Add takes an initialized string variant on the WPD thread.
+    let added = unsafe { ids.Add(&raw const value) }.map_err(wpd_write_error);
+    // SAFETY: the variant was allocated by GetValue and remains owned by this caller.
+    let _ = unsafe { PropVariantClear(&raw mut value) };
+    added?;
+    Ok(ids)
+}
+
+fn move_unsupported(status: HRESULT) -> bool {
+    use windows::Win32::Foundation::{E_NOTIMPL, ERROR_NOT_SUPPORTED};
+    status == E_NOTIMPL || status == HRESULT::from_win32(ERROR_NOT_SUPPORTED.0)
+}
+
+fn object_result(results: Option<IPortableDevicePropVariantCollection>) -> RemoteResult<()> {
+    let mut result = PROPVARIANT::default();
+    let results = results.ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?;
+    // SAFETY: GetAt writes the first object's status into a valid, empty variant.
+    unsafe { results.GetAt(0, &raw mut result) }.map_err(wpd_write_error)?;
+    // SAFETY: GetAt initialized the ordinary tagged variant, as opposed to the DECIMAL arm.
+    let value = unsafe { &result.Anonymous.Anonymous };
+    let status = (value.vt == VT_ERROR).then(|| {
+        // SAFETY: VT_ERROR stores its HRESULT in scode.
+        HRESULT(unsafe { value.Anonymous.scode })
+    });
+    // SAFETY: the variant is initialized and owned by this caller.
+    let _ = unsafe { PropVariantClear(&raw mut result) };
+    status
+        .ok_or_else(|| io::Error::from(io::ErrorKind::InvalidData))?
+        .ok()
+        .map_err(wpd_write_error)
+}
+
+fn write_chunk(stream: &IStream, mut chunk: &[u8]) -> RemoteResult<()> {
+    while !chunk.is_empty() {
+        let mut written = 0;
+        // SAFETY: the COM call reads up to `chunk.len()` bytes from a live buffer.
+        unsafe {
+            stream.Write(
+                chunk.as_ptr().cast(),
+                chunk.len() as u32,
+                Some(&raw mut written),
+            )
+        }
+        .ok()
+        .map_err(wpd_write_error)?;
+        if written == 0 || written as usize > chunk.len() {
+            return Err(io::Error::from(io::ErrorKind::WriteZero).into());
+        }
+        chunk = &chunk[written as usize..];
+    }
+    Ok(())
+}
+
+fn wpd_write_error(err: windows::core::Error) -> RemoteError {
+    let code = err.code();
+    if code == E_ACCESSDENIED {
+        RemoteError::Denied
+    } else if code == HRESULT::from_win32(ERROR_WRITE_PROTECT.0) {
+        RemoteError::ReadOnly
+    } else if [ERROR_ALREADY_EXISTS, ERROR_FILE_EXISTS]
+        .iter()
+        .any(|status| code == HRESULT::from_win32(status.0))
+    {
+        RemoteError::Exists
+    } else if code == HRESULT::from_win32(ERROR_DISK_FULL.0) {
+        io::Error::from(io::ErrorKind::StorageFull).into()
+    } else {
+        wpd_error(err)
+    }
+}
+
 /// A WPD failure as what the user should know.
 fn wpd_error(err: windows::core::Error) -> RemoteError {
     let code = err.code();
@@ -556,7 +1205,12 @@ fn wpd_error(err: windows::core::Error) -> RemoteError {
     } else if GONE.contains(&code) {
         RemoteError::DeviceGone
     } else {
-        RemoteError::Server(err.message())
+        let message = err.message();
+        if message.is_empty() {
+            RemoteError::Server(format!("{code:?}"))
+        } else {
+            RemoteError::Server(message)
+        }
     }
 }
 
@@ -647,5 +1301,171 @@ mod tests {
         for d in &devices {
             assert!(!d.key.is_empty() && !d.name.is_empty());
         }
+    }
+
+    #[test]
+    fn cancellation_after_commit_uses_the_device_result() {
+        use std::sync::atomic::{AtomicBool, Ordering};
+        struct Stop(AtomicBool);
+        impl TransferSink for Stop {
+            fn cancelled(&self) -> bool {
+                self.0.load(Ordering::SeqCst)
+            }
+            fn add_bytes(&self, _: u64) {}
+        }
+        let stop = Stop(AtomicBool::new(false));
+        let (events, requests) = flume::bounded(1);
+        let (chunks, input) = flume::bounded(1);
+        std::thread::scope(|scope| {
+            scope.spawn(|| {
+                events.send(UploadEvent::Commit).unwrap();
+                input.recv().unwrap();
+                stop.0.store(true, Ordering::SeqCst);
+                events.send(UploadEvent::Finished(Ok(()))).unwrap();
+            });
+            feed_upload(&requests, &chunks, &mut io::empty(), &stop).unwrap();
+        });
+        assert!(stop.cancelled());
+    }
+
+    #[expect(
+        clippy::print_stdout,
+        reason = "report the native move capability in the opt-in hardware test"
+    )]
+    fn check_native_move(
+        wpd: &Wpd,
+        key: &str,
+        renamed: &str,
+        nested: &str,
+        bytes: &[u8],
+    ) -> RemoteResult<()> {
+        use crate::hub::NoProgress;
+        let original = wpd.stat(key, renamed)?;
+        let native_dest = format!("{nested}/renamed.bin");
+        let native = wpd.try_move(key, renamed, &native_dest, &original)?;
+        println!("Device-side move supported: {native}");
+        if native {
+            assert!(matches!(wpd.stat(key, renamed), Err(RemoteError::NotFound)));
+            let moved = wpd.stat(key, &native_dest)?;
+            let mut copy = Vec::new();
+            wpd.read_object(key, &native_dest, &moved, &mut copy, &NoProgress)?;
+            assert_eq!(copy, bytes);
+            wpd.remove_copied(key, &native_dest, &moved)?;
+        }
+        let folder_snapshot = wpd.stat(key, nested)?;
+        assert!(matches!(
+            wpd.remove_copied(key, nested, &folder_snapshot),
+            Err(RemoteError::SourceChanged)
+        ));
+
+        Ok(())
+    }
+
+    #[test]
+    #[ignore = "writes a temporary folder on the MTP device named in ARKE_MTP_TEST_DEVICE"]
+    fn writes_to_a_connected_phone() {
+        use crate::hub::NoProgress;
+
+        fn after_reconnect<T>(mut operation: impl FnMut() -> RemoteResult<T>) -> RemoteResult<T> {
+            let until = Instant::now() + Duration::from_secs(10);
+            loop {
+                match operation() {
+                    Err(RemoteError::DeviceGone | RemoteError::Server(_))
+                        if Instant::now() < until =>
+                    {
+                        std::thread::sleep(Duration::from_millis(250));
+                    }
+                    result => return result,
+                }
+            }
+        }
+
+        let name = std::env::var("ARKE_MTP_TEST_DEVICE")
+            .unwrap_or_else(|_| panic!("set ARKE_MTP_TEST_DEVICE to the exact device name"));
+        let wpd = Wpd::new();
+        let mut devices = wpd
+            .devices()
+            .unwrap()
+            .into_iter()
+            .filter(|d| d.name == name);
+        let device = devices
+            .next()
+            .unwrap_or_else(|| panic!("the requested device must be connected: {name}"));
+        assert!(devices.next().is_none(), "the device name must be unique");
+        let storages = wpd.list(&device.key, "/").unwrap();
+        let [storage] = storages.as_slice() else {
+            panic!("the test requires exactly one exposed storage");
+        };
+        let nonce = SystemTime::now()
+            .duration_since(SystemTime::UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let dir = format!("/{}/Arke-MTP-test-{nonce}", storage.name);
+        let key = &device.key;
+        wpd.mkdir(key, &dir)
+            .unwrap_or_else(|err| panic!("create {dir}: {err:?}"));
+
+        let exercise = || -> RemoteResult<()> {
+            let source = format!("{dir}/upload.bin");
+            let renamed = format!("{dir}/renamed.bin");
+            let empty = format!("{dir}/empty.txt");
+            let partial = format!("{dir}/partial.bin");
+            let nested = format!("{dir}/nested");
+            let nested_renamed = format!("{dir}/renamed folder");
+            let bytes: Vec<u8> = (0..=250).cycle().take(1_100_000).collect();
+            let len = bytes.len() as u64;
+            wpd.upload(key, &source, &mut bytes.as_slice(), len, &NoProgress)?;
+            let listed = wpd.stat(key, &source)?;
+            wpd.rename(key, &source, &renamed)?;
+            wpd.upload(key, &source, &mut bytes.as_slice(), len, &NoProgress)?;
+            assert!(matches!(
+                wpd.remove_copied(key, &source, &listed),
+                Err(RemoteError::SourceChanged)
+            ));
+            let replacement = wpd.stat(key, &source)?;
+            assert_ne!(listed.id, replacement.id);
+            wpd.remove_copied(key, &source, &replacement)?;
+            assert!(matches!(wpd.stat(key, &source), Err(RemoteError::NotFound)));
+            let mut read = Vec::new();
+            wpd.read(key, &renamed, &mut read, len, &NoProgress)?;
+            assert_eq!(read, bytes);
+            wpd.upload(key, &empty, &mut io::empty(), 0, &NoProgress)?;
+            assert_eq!(wpd.stat(key, &empty)?.size, 0);
+            assert!(matches!(
+                wpd.upload(key, &renamed, &mut io::empty(), 0, &NoProgress),
+                Err(RemoteError::Exists)
+            ));
+            assert!(
+                wpd.upload(key, &partial, &mut &bytes[..70_000], len, &NoProgress)
+                    .is_err()
+            );
+            let after_failure = after_reconnect(|| wpd.stat(key, &partial));
+            assert!(
+                matches!(after_failure, Err(RemoteError::NotFound)),
+                "{after_failure:?}"
+            );
+            wpd.delete(key, &empty, &NoProgress)?;
+            assert!(matches!(wpd.stat(key, &empty), Err(RemoteError::NotFound)));
+            wpd.mkdir(key, &nested)?;
+            wpd.upload(
+                key,
+                &format!("{nested}/nested.txt"),
+                &mut &b"data"[..],
+                4,
+                &NoProgress,
+            )?;
+            check_native_move(&wpd, key, &renamed, &nested, &bytes)?;
+            wpd.rename(key, &nested, &nested_renamed)?;
+            assert_eq!(
+                wpd.stat(key, &format!("{nested_renamed}/nested.txt"))?.size,
+                4
+            );
+            Ok(())
+        };
+        let result = std::panic::catch_unwind(exercise);
+        let cleanup = after_reconnect(|| wpd.delete(key, &dir, &NoProgress));
+        cleanup.unwrap_or_else(|err| panic!("remove {dir}: {err:?}; test: {result:?}"));
+        assert!(matches!(wpd.stat(key, &dir), Err(RemoteError::NotFound)));
+        result.unwrap().unwrap();
     }
 }

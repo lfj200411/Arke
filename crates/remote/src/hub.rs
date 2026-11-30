@@ -16,7 +16,7 @@ use crate::creds::SecretStore;
 use crate::dav::{DavClient, Transport};
 use crate::error::{HostKey, RemoteError, RemoteResult};
 use crate::known_hosts::KnownHosts;
-use crate::mtp::{Device, Portable};
+use crate::mtp::{Device, Object, Portable};
 use crate::sftp::{self, SftpConn, SshAuth};
 
 /// One SFTP request (listing a folder may take a while on slow links).
@@ -58,6 +58,30 @@ pub struct RemotesConfig {
     pub transport: Arc<dyn Transport>,
     /// Phones and other portable devices (`wpd.rs`; a fake in tests).
     pub portable: Arc<dyn Portable>,
+}
+
+/// A transfer keeps the device object it actually listed and copied.
+#[derive(Clone, Debug)]
+pub struct TransferEntry {
+    /// Source metadata as shown in the directory listing.
+    pub entry: Entry,
+    /// Object identity and metadata for an MTP source.
+    pub phone: Option<Object>,
+}
+
+impl From<Object> for TransferEntry {
+    fn from(object: Object) -> Self {
+        Self {
+            entry: object.entry(),
+            phone: Some(object),
+        }
+    }
+}
+
+impl From<Entry> for TransferEntry {
+    fn from(entry: Entry) -> Self {
+        Self { entry, phone: None }
+    }
 }
 
 type Slot = Arc<tokio::sync::Mutex<Option<Arc<SftpConn>>>>;
@@ -284,6 +308,75 @@ impl Remotes {
         self.portable.devices()
     }
 
+    /// Lists source entries including the identity to use for reads and move cleanup.
+    pub fn transfer_children(&self, url: &RemoteUrl) -> RemoteResult<Vec<TransferEntry>> {
+        if url.scheme.is_mtp() {
+            return Ok(self
+                .portable
+                .list(&url.host, &url.path)?
+                .into_iter()
+                .map(Into::into)
+                .collect());
+        }
+        Ok(self.list(url)?.into_iter().map(Into::into).collect())
+    }
+
+    /// Resolves the top-level source of a transfer.
+    pub fn transfer_entry(&self, url: &RemoteUrl) -> RemoteResult<TransferEntry> {
+        if url.scheme.is_mtp() {
+            return self.portable.stat(&url.host, &url.path).map(Into::into);
+        }
+        self.stat(url).map(Into::into)
+    }
+
+    /// Reads the listed MTP object, or streams a server file by URL.
+    pub fn download_listed(
+        &self,
+        url: &RemoteUrl,
+        phone: Option<&Object>,
+        out: &mut dyn std::io::Write,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        if let Some(object) = phone {
+            self.portable
+                .read_object(&url.host, &url.path, object, out, sink)
+                .map(|_| ())
+        } else {
+            self.download_to(url, out, sink)
+        }
+    }
+
+    /// Attempts a device-side move without renaming or crossing storages.
+    pub fn try_phone_move(
+        &self,
+        from: &RemoteUrl,
+        to: &RemoteUrl,
+        source: &Object,
+    ) -> RemoteResult<bool> {
+        if !from.scheme.is_mtp() || !from.same_origin(to) {
+            return Ok(false);
+        }
+        let (parent, name) = crate::mtp::object_location(&from.path)?;
+        let (dest, new_name) = crate::mtp::object_location(&to.path)?;
+        if name != new_name || parent.split('/').nth(1) != dest.split('/').nth(1) {
+            return Ok(false);
+        }
+        if dest == from.path
+            || dest
+                .strip_prefix(&from.path)
+                .is_some_and(|tail| tail.starts_with('/'))
+        {
+            return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+        }
+        self.portable
+            .try_move(&from.host, &from.path, &to.path, source)
+    }
+
+    /// Removes one copied phone object. Never recursively deletes a folder.
+    pub fn remove_copied(&self, url: &RemoteUrl, object: &Object) -> RemoteResult<()> {
+        self.portable.remove_copied(&url.host, &url.path, object)
+    }
+
     /// Lists a folder.
     pub fn list(&self, url: &RemoteUrl) -> RemoteResult<Vec<Entry>> {
         if url.scheme.is_mtp() {
@@ -336,7 +429,7 @@ impl Remotes {
     /// Creates a folder.
     pub fn mkdir(&self, url: &RemoteUrl) -> RemoteResult<()> {
         if url.scheme.is_mtp() {
-            return Err(RemoteError::ReadOnly);
+            return self.portable.mkdir(&url.host, &url.path);
         }
         if url.scheme.is_dav() {
             return self.dav(url).mkdir(&url.path);
@@ -350,10 +443,7 @@ impl Remotes {
 
     /// Creates an empty file; fails if the name is taken.
     pub fn create_empty(&self, url: &RemoteUrl) -> RemoteResult<()> {
-        if url.scheme.is_mtp() {
-            return Err(RemoteError::ReadOnly);
-        }
-        if self.stat(url).is_ok() {
+        if !url.scheme.is_mtp() && self.stat(url).is_ok() {
             return Err(RemoteError::Exists);
         }
         self.upload_file(Path::new(""), url, &mut std::io::empty(), 0, &NoProgress)
@@ -362,7 +452,10 @@ impl Remotes {
     /// Renames or moves on the same server; never replaces an existing item.
     pub fn rename(&self, from: &RemoteUrl, to: &RemoteUrl) -> RemoteResult<()> {
         if from.scheme.is_mtp() {
-            return Err(RemoteError::ReadOnly);
+            if !from.same_origin(to) {
+                return Err(std::io::Error::from(std::io::ErrorKind::Unsupported).into());
+            }
+            return self.portable.rename(&from.host, &from.path, &to.path);
         }
         if from.scheme.is_dav() {
             let is_dir = self.stat(from)?.is_dir_like();
@@ -379,7 +472,7 @@ impl Remotes {
     /// server: the caller must have confirmed.
     pub fn delete(&self, url: &RemoteUrl, sink: &dyn TransferSink) -> RemoteResult<()> {
         if url.scheme.is_mtp() {
-            return Err(RemoteError::ReadOnly);
+            return self.portable.delete(&url.host, &url.path, sink);
         }
         let entry = self.stat(url)?;
         if url.scheme.is_dav() {
@@ -474,8 +567,8 @@ impl Remotes {
         }
     }
 
-    /// Uploads `len` bytes from `reader` to `url`, replacing a file of that name (callers pick
-    /// free names first). `source` is only for messages.
+    /// Uploads `len` bytes from `reader` to `url`. MTP requires a free name; other backends
+    /// replace an existing file. `source` is only for messages.
     pub fn upload_file(
         &self,
         source: &Path,
@@ -485,28 +578,57 @@ impl Remotes {
         sink: &dyn TransferSink,
     ) -> RemoteResult<()> {
         let _ = source;
+        self.upload(url, reader, len, sink, false)
+    }
+
+    /// Uploads only if the destination name is still free when the server creates it.
+    pub fn upload_new_file(
+        &self,
+        url: &RemoteUrl,
+        reader: &mut dyn std::io::Read,
+        len: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        self.upload(url, reader, len, sink, true)
+    }
+
+    fn upload(
+        &self,
+        url: &RemoteUrl,
+        reader: &mut dyn std::io::Read,
+        len: u64,
+        sink: &dyn TransferSink,
+        exclusive: bool,
+    ) -> RemoteResult<()> {
         if url.scheme.is_mtp() {
-            return Err(RemoteError::ReadOnly);
+            return self
+                .portable
+                .upload(&url.host, &url.path, reader, len, sink);
         }
         if url.scheme.is_dav() {
             let mut last = 0u64;
-            return self.dav(url).upload(&url.path, reader, len, &mut |sent| {
-                sink.add_bytes(sent - last);
-                last = sent;
-                !sink.cancelled()
-            });
+            return self
+                .dav(url)
+                .put(&url.path, reader, len, exclusive, &mut |sent| {
+                    sink.add_bytes(sent - last);
+                    last = sent;
+                    !sink.cancelled()
+                });
         }
         let path = url.path.clone();
         let mut file = self.with_sftp(url, |c| {
             let path = path.clone();
-            async move { c.create(&path).await }
+            async move { c.create(&path, exclusive).await }
         })?;
         let mut buf = vec![0u8; CHUNK];
         let result = loop {
             if sink.cancelled() {
                 break Err(RemoteError::Cancelled);
             }
-            let n = reader.read(&mut buf)?;
+            let n = match reader.read(&mut buf) {
+                Ok(n) => n,
+                Err(err) => break Err(err.into()),
+            };
             if n == 0 {
                 break Ok(());
             }
@@ -532,15 +654,23 @@ impl Remotes {
     /// A local copy of a remote file in the download cache, fetched only if the server's copy
     /// changed (size or time). For previews and for opening in other apps.
     pub fn fetch(&self, url: &RemoteUrl, max: u64) -> RemoteResult<PathBuf> {
-        let entry = self.stat(url)?;
+        let source = self.transfer_entry(url)?;
+        let entry = &source.entry;
         if entry.is_dir_like() {
             return Err(RemoteError::Server("not a file".into()));
         }
         if entry.size > max {
             return Err(RemoteError::TooLarge);
         }
-        let parent = url.parent().unwrap_or_else(|| url.clone());
-        let digest = sha2::Sha256::digest(parent.to_string().as_bytes());
+        // Distinct remote names may have the same Windows spelling.
+        let mut key = sha2::Sha256::new();
+        key.update(url.to_string().as_bytes());
+        if let Some(object) = &source.phone {
+            key.update([0]);
+            key.update(object.id.session.to_le_bytes());
+            key.update(object.id.value.as_bytes());
+        }
+        let digest = key.finalize();
         let folder = arke_core::format::hex(&digest[..8]);
         let dir = self.cache_dir.join(folder);
         std::fs::create_dir_all(&dir)?;
@@ -552,15 +682,12 @@ impl Remotes {
             mark_used(&local);
             return Ok(local);
         }
-        let part = local.with_extension("arke-part");
-        self.download_file(url, &part, &NoProgress)?;
-        if let Some(time) = entry.modified
-            && let Ok(file) = std::fs::File::options().write(true).open(&part)
-        {
-            let _ = file.set_modified(time);
+        let mut part = tempfile::NamedTempFile::new_in(dir)?;
+        self.download_listed(url, source.phone.as_ref(), part.as_file_mut(), &NoProgress)?;
+        if let Some(time) = entry.modified {
+            let _ = part.as_file().set_modified(time);
         }
-        let _ = std::fs::remove_file(&local);
-        std::fs::rename(&part, &local)?;
+        part.persist(&local).map_err(|err| err.error)?;
         Ok(local)
     }
 
