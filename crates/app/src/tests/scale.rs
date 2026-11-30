@@ -67,6 +67,33 @@ fn changing_the_interface_scale_applies_live(cx: &mut TestAppContext) {
     assert_eq!(theme::scale_pct(), 80);
 }
 
+/// The Compact list density makes the sidebar's rows compact too, right away; the other
+/// densities leave them at the standard height.
+#[gpui::test]
+fn compact_density_makes_sidebar_rows_compact(cx: &mut TestAppContext) {
+    let fs = FakeFs::new();
+    fs.insert_dir(r"C:\s", vec![file("a.txt", 1)]);
+    let (ws, cx) = setup_workspace_with(cx, fs, Arc::default(), r"C:\s");
+    let view = ws.update(cx, |ws, _| ws.active_view().clone());
+    wait_until(cx, &view, "load", loaded(r"C:\s"));
+    cx.run_until_parked();
+    let home_row = |cx: &mut VisualTestContext| cx.debug_bounds("open-home").unwrap().size.height;
+    let set = |cx: &mut VisualTestContext, density| {
+        cx.update(|_, cx| {
+            SettingsStore::global(cx).update(cx, |s, cx| s.update(|st| st.density = density, cx));
+        });
+        cx.run_until_parked();
+    };
+    let standard_height = home_row(cx);
+    assert_eq!(standard_height, theme::h_row());
+    set(cx, crate::settings::Density::Compact);
+    let compact_height = home_row(cx);
+    assert_eq!(compact_height, theme::h_row_side());
+    assert!(compact_height < standard_height);
+    set(cx, crate::settings::Density::Comfortable);
+    assert_eq!(home_row(cx), standard_height);
+}
+
 /// Dragging the sidebar's right edge resizes it within the limits and saves the
 /// width; a double-click on the edge brings the default back.
 #[gpui::test]

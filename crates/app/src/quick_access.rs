@@ -1,7 +1,8 @@
 //! Folders pinned to Quick Access in Windows' File Explorer also become Arke favorites (#45).
 //!
 //! One way only: Arke reads Explorer's pins and never changes them. A pin that appears in
-//! Windows is added to the favorites once; unpinning in Windows leaves Arke's favorite alone, and
+//! Windows is added to the favorites once, in the list under the Favorites heading (the tiles
+//! under Home are the user's own pick); unpinning in Windows leaves Arke's favorite alone, and
 //! a favorite removed in Arke stays removed while the folder is still pinned in Windows (that is
 //! what `Settings::quick_access_seen` remembers).
 
@@ -69,6 +70,30 @@ pub(crate) fn is_favorite(settings: &Settings, path: &std::path::Path, places: &
         .any(|p| key(p) == wanted)
 }
 
+/// Once, for settings from when Windows' pins were added to the tiles: the tiles Windows has
+/// pinned move down to the list, in Windows' order, after what is listed already. The default
+/// tiles (`favorites` unset) were not put there by the sync and stay. Returns whether anything
+/// changed.
+fn move_tiles_to_list(settings: &mut Settings, windows_pinned: &[PathBuf]) -> bool {
+    if settings.quick_access_in_list {
+        return false;
+    }
+    settings.quick_access_in_list = true;
+    let Some(tiles) = settings.favorites.as_mut() else {
+        return true;
+    };
+    for path in windows_pinned {
+        let wanted = key(path);
+        if let Some(at) = tiles.iter().position(|p| key(p) == wanted) {
+            let moved = tiles.remove(at);
+            if !settings.pinned.iter().any(|p| key(p) == wanted) {
+                settings.pinned.push(moved);
+            }
+        }
+    }
+    true
+}
+
 /// Adds the folders newly pinned in Windows to the favorites, and remembers what Windows has
 /// pinned. Returns whether the settings changed.
 ///
@@ -83,6 +108,8 @@ pub(crate) fn sync(settings: &mut Settings, windows_pinned: &[PathBuf], places: 
     let arranged = settings.favorites.is_some() || !settings.pinned.is_empty();
     if settings.quick_access_seen.is_none() && arranged {
         settings.quick_access_seen = Some(windows_pinned.to_vec());
+        // Nothing of Windows' was added to these tiles: there is nothing to move later.
+        settings.quick_access_in_list = true;
         return true;
     }
     let seen: HashSet<String> = settings
@@ -91,7 +118,7 @@ pub(crate) fn sync(settings: &mut Settings, windows_pinned: &[PathBuf], places: 
         .flatten()
         .map(|p| key(p))
         .collect();
-    let mut changed = false;
+    let mut changed = move_tiles_to_list(settings, windows_pinned);
     for path in windows_pinned {
         if seen.contains(&key(path)) || is_favorite(settings, path, places) {
             continue;
@@ -273,5 +300,40 @@ mod tests {
         assert!(sync(&mut st, &[p("extra")], &places()));
         assert_eq!(st.pinned, vec![p("extra")]);
         assert_eq!(st.tiles(&places()).len(), FAVORITES_MAX);
+    }
+
+    #[test]
+    fn a_new_pin_goes_to_the_list_with_room_on_the_tiles() {
+        let mut st = Settings {
+            favorites: Some(vec![p("tile")]),
+            // Synced before, with nothing pinned in Windows then: "extra" is new.
+            quick_access_seen: Some(Vec::new()),
+            ..Settings::default()
+        };
+        assert!(sync(&mut st, &[p("extra")], &places()));
+        assert_eq!(st.pinned, vec![p("extra")]);
+        assert_eq!(st.favorites, Some(vec![p("tile")]));
+    }
+
+    /// Settings from when Windows' pins went on the tiles: they move down to the list once, in
+    /// Windows' order; a tile of the user's own stays, and one moved back up later stays too.
+    #[test]
+    fn tiles_added_by_an_older_sync_move_to_the_list_once() {
+        let mut st = Settings {
+            favorites: Some(vec![p("b"), p("mine"), p("A")]),
+            pinned: vec![p("listed")],
+            quick_access_seen: Some(vec![p("a"), p("b")]),
+            ..Settings::default()
+        };
+        assert!(sync(&mut st, &[p("a"), p("b")], &places()));
+        assert_eq!(st.favorites, Some(vec![p("mine")]));
+        assert_eq!(st.pinned, vec![p("listed"), p("A"), p("b")]);
+        assert!(st.quick_access_in_list);
+
+        assert!(st.move_to_tiles(&p("b"), &places()));
+        let saved = serde_json::to_string(&st).unwrap();
+        let mut st: Settings = serde_json::from_str(&saved).unwrap();
+        assert!(!sync(&mut st, &[p("a"), p("b")], &places()));
+        assert_eq!(st.favorites, Some(vec![p("mine"), p("b")]));
     }
 }
