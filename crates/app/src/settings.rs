@@ -882,6 +882,9 @@ pub(crate) struct Settings {
     /// (#45). `None` until the first sync. Kept so a folder removed from the favorites here is not
     /// added back while it stays pinned in Windows.
     pub(crate) quick_access_seen: Option<Vec<PathBuf>>,
+    /// Folders pinned in Windows go into the list under the Favorites heading. `false` in
+    /// settings from when they went on the tiles: the next sync moves those down, once.
+    pub(crate) quick_access_in_list: bool,
     /// Recycle Bin row at the end of the pinned list.
     pub(crate) recycle_pinned: bool,
     /// Recent folders, newest first (for Ctrl+T).
@@ -1249,6 +1252,7 @@ impl Default for Settings {
             pinned: Vec::new(),
             favorites: None,
             quick_access_seen: None,
+            quick_access_in_list: false,
             recycle_pinned: true,
             recent: Vec::new(),
             tab_layout: TabLayout::default(),
