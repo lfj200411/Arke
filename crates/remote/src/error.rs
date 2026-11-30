@@ -69,7 +69,13 @@ pub enum RemoteError {
     /// The user cancelled.
     #[error("{}", t!("remote.cancelled"))]
     Cancelled,
-    /// Phones are read-only in this version (`mtp.rs`).
+    /// The source was replaced or changed during the transfer.
+    #[error("{}", t!("remote.source_changed"))]
+    SourceChanged,
+    /// The device did not report the outcome after accepting a commit.
+    #[error("{}", t!("remote.commit_unknown"))]
+    CommitUnknown,
+    /// The location or device is read-only.
     #[error("{}", t!("remote.read_only"))]
     ReadOnly,
     /// The phone refused access: its screen is locked, or it isn't sharing files.

@@ -2,54 +2,86 @@
 //! [`Portable`] trait the WPD backend implements, so everything above it is tested without a
 //! phone.
 
-#![expect(missing_docs, reason = "test support: a failure should stop the test")]
-
 use std::collections::BTreeMap;
-use std::io::Write;
+use std::io::{self, Read, Write};
 use std::time::SystemTime;
 
 use parking_lot::Mutex;
 
 use crate::error::{RemoteError, RemoteResult};
 use crate::hub::TransferSink;
-use crate::mtp::{Device, Object, Portable, segments};
+use crate::mtp::{Device, Object, ObjectId, Portable, object_location, segments};
 
 /// A file or folder on a fake device.
 #[derive(Clone, Debug)]
-pub enum Node {
+pub struct Node {
+    id: u64,
+    data: Data,
+}
+
+#[derive(Clone, Debug)]
+enum Data {
     File(Vec<u8>),
-    Folder(BTreeMap<String, Self>),
+    Folder(BTreeMap<String, Node>),
 }
 
 impl Node {
+    fn new(data: Data) -> Self {
+        static NEXT: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+        Self {
+            id: NEXT.fetch_add(1, std::sync::atomic::Ordering::Relaxed),
+            data,
+        }
+    }
+
     /// A folder holding `items`.
     pub fn folder<const N: usize>(items: [(&str, Self); N]) -> Self {
-        Self::Folder(items.into_iter().map(|(k, v)| (k.to_owned(), v)).collect())
+        Self::new(Data::Folder(
+            items.into_iter().map(|(k, v)| (k.to_owned(), v)).collect(),
+        ))
     }
 
     /// A file holding `bytes`.
     pub fn file(bytes: &[u8]) -> Self {
-        Self::File(bytes.to_vec())
+        Self::new(Data::File(bytes.to_vec()))
     }
 
     fn at(&self, path: &str) -> Option<&Self> {
         let mut node = self;
         for name in segments(path) {
-            match node {
-                Self::Folder(items) => node = items.get(name)?,
-                Self::File(_) => return None,
+            match &node.data {
+                Data::Folder(items) => node = items.get(name)?,
+                Data::File(_) => return None,
             }
         }
         Some(node)
     }
 
+    fn folder_mut(&mut self, path: &str) -> RemoteResult<&mut BTreeMap<String, Self>> {
+        let mut node = self;
+        for name in segments(path) {
+            let Data::Folder(items) = &mut node.data else {
+                return Err(RemoteError::NotFound);
+            };
+            node = items.get_mut(name).ok_or(RemoteError::NotFound)?;
+        }
+        match &mut node.data {
+            Data::Folder(items) => Ok(items),
+            Data::File(_) => Err(RemoteError::NotFound),
+        }
+    }
+
     fn object(name: &str, node: &Self) -> Object {
         Object {
+            id: ObjectId {
+                session: 0,
+                value: node.id.to_string(),
+            },
             name: name.to_owned(),
-            is_folder: matches!(node, Self::Folder(_)),
-            size: match node {
-                Self::File(bytes) => bytes.len() as u64,
-                Self::Folder(_) => 0,
+            is_folder: matches!(node.data, Data::Folder(_)),
+            size: match &node.data {
+                Data::File(bytes) => bytes.len() as u64,
+                Data::Folder(_) => 0,
             },
             modified: Some(SystemTime::UNIX_EPOCH + std::time::Duration::from_secs(1_700_000_000)),
         }
@@ -102,6 +134,75 @@ impl FakeDevices {
         }
         f(&root)
     }
+
+    fn with_mut<T>(
+        &self,
+        key: &str,
+        f: impl FnOnce(&mut Node) -> RemoteResult<T>,
+    ) -> RemoteResult<T> {
+        let mut devices = self.devices.lock();
+        let (_, root, locked) = devices
+            .iter_mut()
+            .find(|(device, _, _)| device.key == key)
+            .ok_or(RemoteError::DeviceGone)?;
+        if *locked {
+            return Err(RemoteError::Locked);
+        }
+        let result = f(root);
+        drop(devices);
+        result
+    }
+
+    fn read_file(
+        &self,
+        device: &str,
+        path: &str,
+        expected: Option<&Object>,
+        out: &mut dyn Write,
+        max: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<u64> {
+        let bytes = self.with(device, |root| {
+            let node = root.at(path).ok_or(RemoteError::NotFound)?;
+            if expected.is_some_and(|o| !o.matches(&Node::object(&o.name, node))) {
+                return Err(RemoteError::SourceChanged);
+            }
+            match &node.data {
+                Data::File(bytes) => Ok(bytes.clone()),
+                Data::Folder(_) => Err(RemoteError::Server("not a file".into())),
+            }
+        })?;
+        let n = bytes.len().min(usize::try_from(max).unwrap_or(usize::MAX));
+        for chunk in bytes[..n].chunks(4) {
+            if sink.cancelled() {
+                return Err(RemoteError::Cancelled);
+            }
+            out.write_all(chunk)?;
+            sink.add_bytes(chunk.len() as u64);
+        }
+        Ok(n as u64)
+    }
+
+    fn create(&self, device: &str, path: &str, node: Node) -> RemoteResult<()> {
+        let (parent, name) = object_location(path)?;
+        self.with_mut(device, |root| {
+            let items = root.folder_mut(parent)?;
+            free_name(items, name, None)?;
+            items.insert(name.to_owned(), node);
+            Ok(())
+        })
+    }
+}
+
+fn free_name(items: &BTreeMap<String, Node>, name: &str, except: Option<&str>) -> RemoteResult<()> {
+    let name = name.to_lowercase();
+    if items
+        .keys()
+        .any(|key| Some(key.as_str()) != except && key.to_lowercase() == name)
+    {
+        return Err(RemoteError::Exists);
+    }
+    Ok(())
 }
 
 impl Portable for FakeDevices {
@@ -115,11 +216,11 @@ impl Portable for FakeDevices {
     }
 
     fn list(&self, device: &str, path: &str) -> RemoteResult<Vec<Object>> {
-        self.with(device, |root| match root.at(path) {
-            Some(Node::Folder(items)) => {
+        self.with(device, |root| match root.at(path).map(|n| &n.data) {
+            Some(Data::Folder(items)) => {
                 Ok(items.iter().map(|(k, v)| Node::object(k, v)).collect())
             }
-            Some(Node::File(_)) => Err(RemoteError::Server("not a folder".into())),
+            Some(Data::File(_)) => Err(RemoteError::Server("not a folder".into())),
             None => Err(RemoteError::NotFound),
         })
     }
@@ -140,20 +241,93 @@ impl Portable for FakeDevices {
         max: u64,
         sink: &dyn TransferSink,
     ) -> RemoteResult<u64> {
-        let bytes = self.with(device, |root| match root.at(path) {
-            Some(Node::File(bytes)) => Ok(bytes.clone()),
-            Some(Node::Folder(_)) => Err(RemoteError::Server("not a file".into())),
-            None => Err(RemoteError::NotFound),
-        })?;
-        let n = bytes.len().min(usize::try_from(max).unwrap_or(usize::MAX));
-        for chunk in bytes[..n].chunks(4) {
-            if sink.cancelled() {
-                return Err(RemoteError::Cancelled);
+        self.read_file(device, path, None, out, max, sink)
+    }
+
+    fn read_object(
+        &self,
+        device: &str,
+        path: &str,
+        object: &Object,
+        out: &mut dyn Write,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<u64> {
+        self.read_file(device, path, Some(object), out, u64::MAX, sink)
+    }
+
+    fn remove_copied(&self, device: &str, path: &str, object: &Object) -> RemoteResult<()> {
+        let (parent, name) = object_location(path)?;
+        self.with_mut(device, |root| {
+            let items = root.folder_mut(parent)?;
+            let node = items.get(name).ok_or(RemoteError::NotFound)?;
+            if !object.matches(&Node::object(name, node))
+                || matches!(&node.data, Data::Folder(children) if !children.is_empty())
+            {
+                return Err(RemoteError::SourceChanged);
             }
-            out.write_all(chunk)?;
-            sink.add_bytes(chunk.len() as u64);
+            items.remove(name);
+            Ok(())
+        })
+    }
+
+    fn mkdir(&self, device: &str, path: &str) -> RemoteResult<()> {
+        self.create(device, path, Node::folder([]))
+    }
+
+    fn upload(
+        &self,
+        device: &str,
+        path: &str,
+        reader: &mut dyn Read,
+        mut len: u64,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        let (parent, name) = object_location(path)?;
+        self.with_mut(device, |root| {
+            free_name(root.folder_mut(parent)?, name, None)
+        })?;
+        let mut bytes = Vec::new();
+        while len > 0 && !sink.cancelled() {
+            let mut chunk = [0; 4];
+            let n = len.min(4);
+            let chunk = &mut chunk[..n as usize];
+            reader.read_exact(chunk)?;
+            bytes.extend_from_slice(chunk);
+            sink.add_bytes(n);
+            len -= n;
         }
-        Ok(n as u64)
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        self.create(device, path, Node::new(Data::File(bytes)))
+    }
+
+    fn rename(&self, device: &str, from: &str, to: &str) -> RemoteResult<()> {
+        let (parent, name) = object_location(from)?;
+        let (to_parent, new_name) = object_location(to)?;
+        if parent != to_parent {
+            return Err(io::Error::from(io::ErrorKind::Unsupported).into());
+        }
+        self.with_mut(device, |root| {
+            let items = root.folder_mut(parent)?;
+            free_name(items, new_name, Some(name))?;
+            let item = items.remove(name).ok_or(RemoteError::NotFound)?;
+            items.insert(new_name.to_owned(), item);
+            Ok(())
+        })
+    }
+
+    fn delete(&self, device: &str, path: &str, sink: &dyn TransferSink) -> RemoteResult<()> {
+        if sink.cancelled() {
+            return Err(RemoteError::Cancelled);
+        }
+        let (parent, name) = object_location(path)?;
+        self.with_mut(device, |root| {
+            root.folder_mut(parent)?
+                .remove(name)
+                .ok_or(RemoteError::NotFound)?;
+            Ok(())
+        })
     }
 }
 
@@ -230,38 +404,45 @@ mod tests {
         assert_eq!(std::fs::read(&dest).unwrap(), b"jpeg bytes");
     }
 
-    /// Nothing on the phone changes in this version.
     #[test]
-    fn nothing_on_a_phone_is_changed() {
+    fn phone_writes_preserve_existing_files_and_storage_roots() {
         let (_, remotes) = phone();
         let dcim = url("mtp://pixel-7-3fa2c1/Internal shared storage/DCIM");
         let photo = dcim.join("IMG_0001.jpg");
+        let folder = dcim.join("new");
+        let file = folder.join("test.bin");
+        let renamed = folder.join("renamed.bin");
+        let empty = folder.join("empty.txt");
+
+        remotes.mkdir(&folder).unwrap();
+        remotes
+            .upload_file(
+                Path::new("test.bin"),
+                &file,
+                &mut &b"contents"[..],
+                8,
+                &NoProgress,
+            )
+            .unwrap();
+        remotes.create_empty(&empty).unwrap();
         assert!(matches!(
-            remotes.mkdir(&dcim.join("new")),
-            Err(RemoteError::ReadOnly)
+            remotes.rename(&file, &empty),
+            Err(RemoteError::Exists)
         ));
         assert!(matches!(
-            remotes.delete(&photo, &NoProgress),
-            Err(RemoteError::ReadOnly)
+            remotes.create_empty(&file),
+            Err(RemoteError::Exists)
         ));
+        remotes.rename(&file, &renamed).unwrap();
+        assert_eq!(remotes.read(&renamed, 8).unwrap(), b"contents");
+        assert!(matches!(remotes.stat(&file), Err(RemoteError::NotFound)));
         assert!(matches!(
-            remotes.rename(&photo, &dcim.join("b.jpg")),
+            remotes.delete(&dcim.parent().unwrap(), &NoProgress),
             Err(RemoteError::ReadOnly)
         ));
-        assert!(matches!(
-            remotes.upload_file(
-                Path::new("a"),
-                &dcim.join("a"),
-                &mut std::io::empty(),
-                0,
-                &NoProgress
-            ),
-            Err(RemoteError::ReadOnly)
-        ));
-        assert!(matches!(
-            remotes.create_empty(&dcim.join("a")),
-            Err(RemoteError::ReadOnly)
-        ));
+        remotes.delete(&folder, &NoProgress).unwrap();
+        assert!(matches!(remotes.stat(&folder), Err(RemoteError::NotFound)));
+        assert_eq!(remotes.read(&photo, 10).unwrap(), b"jpeg bytes");
     }
 
     /// A locked phone and a pulled cable say what happened.

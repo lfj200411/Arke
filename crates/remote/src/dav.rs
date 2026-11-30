@@ -376,11 +376,26 @@ impl DavClient {
         len: u64,
         progress: Progress<'_>,
     ) -> RemoteResult<()> {
+        self.put(path, reader, len, false, progress)
+    }
+
+    pub(crate) fn put(
+        &self,
+        path: &str,
+        reader: &mut dyn Read,
+        len: u64,
+        exclusive: bool,
+        progress: Progress<'_>,
+    ) -> RemoteResult<()> {
+        let mut headers = vec![("Content-Type", "application/octet-stream".to_owned())];
+        if exclusive {
+            headers.push(("If-None-Match", "*".into()));
+        }
         let status = self.send(
             "PUT",
             path,
             false,
-            vec![("Content-Type", "application/octet-stream".to_owned())],
+            headers,
             Body::Stream { reader, len },
             &mut io::sink(),
             progress,

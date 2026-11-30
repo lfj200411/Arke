@@ -6,15 +6,14 @@
 //! keeps the ids it has seen by path, so a path resolves without listing every folder above it
 //! each time.
 //!
-//! This first version only reads: browsing, copying to the PC, opening a file (downloaded to the
-//! cache first, like any remote file). Nothing on the phone is changed ([`RemoteError::ReadOnly`]),
-//! so a mistake here can't cost anyone their photos.
+//! Writable storages support uploads, new folders, renames and permanent deletion. A storage
+//! itself cannot be changed. Devices that only expose photos can still be read.
 //!
 //! MTP does one thing at a time and is slow; a phone with its screen locked refuses access
 //! ([`RemoteError::Locked`]), and an Android phone shares its files only in "File transfer" mode.
-//! An iPhone shows its photos (DCIM) only, read-only.
+//! An iPhone exposes its photos under DCIM.
 
-use std::io::Write;
+use std::io::{Read, Write};
 use std::time::SystemTime;
 
 use arke_core::{Entry, EntryKind};
@@ -34,6 +33,8 @@ pub struct Device {
 /// One file or folder on a device.
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Object {
+    /// Identifier in the device session that produced this listing.
+    pub id: ObjectId,
     /// File name (what the phone shows).
     pub name: String,
     /// A folder (or a storage, which the device root lists).
@@ -44,7 +45,24 @@ pub struct Object {
     pub modified: Option<SystemTime>,
 }
 
+/// WPD object IDs are valid only within the session that issued them.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct ObjectId {
+    /// Changes each time the device is opened.
+    pub session: u64,
+    /// The identifier passed to the driver.
+    pub value: String,
+}
+
 impl Object {
+    /// Directory timestamps can change as their copied children are removed.
+    pub(crate) fn matches(&self, current: &Self) -> bool {
+        self.id == current.id
+            && self.name == current.name
+            && self.is_folder == current.is_folder
+            && (self.is_folder || (self.size == current.size && self.modified == current.modified))
+    }
+
     /// As a directory entry.
     pub fn entry(&self) -> Entry {
         Entry::new(
@@ -79,6 +97,57 @@ pub trait Portable: Send + Sync {
         max: u64,
         sink: &dyn TransferSink,
     ) -> RemoteResult<u64>;
+    /// Reads a listed file. Writable backends pin the object ID on the device thread.
+    fn read_object(
+        &self,
+        device: &str,
+        path: &str,
+        object: &Object,
+        out: &mut dyn Write,
+        sink: &dyn TransferSink,
+    ) -> RemoteResult<u64> {
+        if !object.matches(&self.stat(device, path)?) {
+            return Err(RemoteError::SourceChanged);
+        }
+        self.read(device, path, out, u64::MAX, sink)
+    }
+    /// Removes a copied object only if it is still at this path. Folders must be empty.
+    fn remove_copied(&self, _device: &str, _path: &str, _object: &Object) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
+    /// Creates a folder inside a storage, failing if the name is taken.
+    fn mkdir(&self, _device: &str, _path: &str) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
+    /// Creates a file of exactly `len` bytes. Existing objects are kept intact.
+    fn upload(
+        &self,
+        _device: &str,
+        _path: &str,
+        _reader: &mut dyn Read,
+        _len: u64,
+        _sink: &dyn TransferSink,
+    ) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
+    /// Moves an object within the same storage when supported. False means no move was attempted.
+    fn try_move(
+        &self,
+        _device: &str,
+        _from: &str,
+        _to: &str,
+        _source: &Object,
+    ) -> RemoteResult<bool> {
+        Ok(false)
+    }
+    /// Renames an object within its folder, without replacing another object.
+    fn rename(&self, _device: &str, _from: &str, _to: &str) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
+    /// Permanently removes an object, including the contents of a folder.
+    fn delete(&self, _device: &str, _path: &str, _sink: &dyn TransferSink) -> RemoteResult<()> {
+        Err(RemoteError::ReadOnly)
+    }
 }
 
 /// No devices (other platforms; tests that don't need any).
@@ -151,6 +220,21 @@ pub fn is_portable(info: &DeviceInfo) -> bool {
 /// `/a/b` -> `["a", "b"]`; `/` -> `[]`.
 pub fn segments(path: &str) -> Vec<&str> {
     path.split('/').filter(|s| !s.is_empty()).collect()
+}
+
+/// The parent and name of an object inside a storage. The device and storage roots are read-only.
+pub(crate) fn object_location(path: &str) -> RemoteResult<(&str, &str)> {
+    let (parent, name) = path.rsplit_once('/').ok_or(RemoteError::ReadOnly)?;
+    if !parent.starts_with('/') || parent == "/" || name.is_empty() {
+        return Err(RemoteError::ReadOnly);
+    }
+    if path[1..]
+        .split('/')
+        .any(|part| part.is_empty() || matches!(part, "." | "..") || part.contains(['\\', '\0']))
+    {
+        return Err(std::io::Error::from(std::io::ErrorKind::InvalidInput).into());
+    }
+    Ok((parent, name))
 }
 
 #[cfg(test)]

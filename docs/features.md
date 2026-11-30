@@ -91,8 +91,9 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   allow it for that location). Mapped drives and network places can get names of their own, kept in
   Arke only.
 - OneDrive and other cloud folders with sync status. Previews never download online-only files.
-- Phones and other devices connected by USB show under This PC: browse them, open files and copy them
-  to the PC (read-only for now, so nothing on the device changes).
+- Phones and other devices connected by USB show under This PC: browse them, open files and copy
+  them to the PC. With Android set to file transfer, files can also be copied onto writable
+  storage, and files and folders created, renamed and deleted there.
 - Archives: preview and extract zip and 7z (password-protected ones too), tar (.gz, .xz, .bz2, .zst)
   and RAR, compress to zip. RAR and the xz / bzip2 / zstd tars need Windows 11 (they use the
   libarchive built into it; 23H2 and later reads them all).

@@ -186,17 +186,39 @@ remote.cert:
   ru: "Сертификат сервера не является доверенным"
   fr: "Le certificat du serveur n'est pas approuvé"
   ko: "서버의 인증서를 신뢰할 수 없습니다"
+remote.source_changed:
+  en: The source changed during the transfer. Check the remaining files.
+  zh-TW: 來源在傳輸期間已變更，請檢查剩餘檔案。
+  zh-CN: 源项目在传输期间发生了变化，请检查剩余文件。
+  de: Die Quelle hat sich während der Übertragung geändert. Prüfen Sie die verbleibenden Dateien.
+  es: El origen cambió durante la transferencia. Comprueba los archivos restantes.
+  pt-BR: A origem mudou durante a transferência. Verifique os arquivos restantes.
+  ja: 転送中に転送元が変更されました。残っているファイルを確認してください。
+  ru: "Источник изменился во время передачи. Проверьте оставшиеся файлы."
+  fr: "La source a changé pendant le transfert. Vérifiez les fichiers restants."
+  ko: "전송 중 원본이 변경되었습니다. 남은 파일을 확인하세요."
+remote.commit_unknown:
+  en: The device did not confirm the upload. Check the destination before trying again.
+  zh-TW: 裝置尚未確認上傳結果。請先檢查目的地，再重試。
+  zh-CN: 设备未确认上传结果，请先检查目标目录再重试。
+  de: Das Gerät hat den Upload nicht bestätigt. Prüfen Sie das Ziel vor einem erneuten Versuch.
+  es: El dispositivo no confirmó la carga. Comprueba el destino antes de reintentar.
+  pt-BR: O dispositivo não confirmou o envio. Confira o destino antes de tentar novamente.
+  ja: デバイスからアップロードの確認がありません。再試行する前に転送先を確認してください。
+  ru: "Устройство не подтвердило загрузку. Проверьте место назначения перед повторной попыткой."
+  fr: "L'appareil n'a pas confirmé l'envoi. Vérifiez la destination avant de réessayer."
+  ko: "기기가 업로드를 확인하지 않았습니다. 다시 시도하기 전에 대상을 확인하세요."
 remote.read_only:
-  en: Arke can only read from phones for now
-  zh-TW: Arke 目前只能讀取手機上的檔案
-  zh-CN: Arke 目前只能读取手机上的文件
-  de: Arke kann von Telefonen vorerst nur lesen
-  es: Por ahora Arke solo puede leer de los teléfonos
-  pt-BR: Por enquanto o Arke só consegue ler de celulares
-  ja: 現在、Arke はスマートフォンからの読み取りにのみ対応しています
-  ru: "Пока Arke может только читать данные с телефонов"
-  fr: "Arke ne peut que lire depuis les téléphones pour l'instant"
-  ko: "현재 Arke는 휴대폰에서 읽기만 지원합니다"
+  en: This location on the device is read-only
+  zh-TW: 裝置上的這個位置為唯讀
+  zh-CN: 设备上的这个位置是只读的
+  de: Dieser Speicherort auf dem Gerät ist schreibgeschützt
+  es: Esta ubicación del dispositivo es de solo lectura
+  pt-BR: Este local no dispositivo é somente leitura
+  ja: デバイス上のこの場所は読み取り専用です
+  ru: "Это расположение на устройстве доступно только для чтения"
+  fr: "Cet emplacement sur l'appareil est en lecture seule"
+  ko: "기기의 이 위치는 읽기 전용입니다"
 remote.locked:
   en: The phone denied access. Unlock it and choose File transfer on it
   zh-TW: 手機拒絕存取。請解鎖手機，並在手機上選擇「檔案傳輸」
