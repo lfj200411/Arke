@@ -92,7 +92,7 @@ Arke was featured in [Ruan Yifeng's tech weekly #420](https://www.ruanyifeng.com
 - Favorites at the top of the sidebar and on Home, as tiles and a list: add a folder or a tab from
   its menu, or drag it there. Drag them to reorder (the others make room, like app icons on a
   phone) or out to remove them, and rename them without renaming the folder. Folders pinned to
-  Quick Access in File Explorer show up too.
+  Quick Access in File Explorer show up in the list too.
 - One window by default (since 0.7): folders from other apps, Win+E and starting Arke again add a
   tab to the window you used last. Turn off "Single window" in settings for a window each.
 - With "New windows open to: Last tabs", the windows open when you quit Arke (or Windows shuts
