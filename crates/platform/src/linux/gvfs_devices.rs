@@ -3,7 +3,7 @@
 //! of its own, `/run/user/<uid>/gvfs/mtp:host=<name>` (or `gphoto2:host=...`), with a folder for
 //! each storage in it. This reads those folders as Arke's portable devices ([`Portable`], what
 //! WPD is on Windows), so a phone is a place under This PC whose locations are `mtp://<key>/...`,
-//! browsed, copied from and previewed, and, as on Windows, never written to.
+//! browsed, copied from and previewed. The gvfs backend is read-only.
 //!
 //! Only what gvfs has mounted is found: the desktop mounts a phone when it is plugged in and
 //! unlocked (Nautilus, the file chooser or `gio mount` start it). A phone with its screen
@@ -18,7 +18,7 @@ use std::path::{Component, Path, PathBuf};
 
 use arke_remote::TransferSink;
 use arke_remote::error::{RemoteError, RemoteResult};
-use arke_remote::mtp::{Device, Object, Portable, device_key, segments};
+use arke_remote::mtp::{Device, Object, ObjectId, Portable, device_key, segments};
 use serde::Deserialize;
 use zbus::zvariant::{OwnedObjectPath, OwnedValue, Type};
 
@@ -222,7 +222,12 @@ fn failure(err: std::io::Error) -> RemoteError {
 }
 
 fn object(name: String, meta: &std::fs::Metadata) -> Object {
+    use std::os::unix::fs::MetadataExt as _;
     Object {
+        id: ObjectId {
+            session: meta.dev(),
+            value: meta.ino().to_string(),
+        },
         name,
         is_folder: meta.is_dir(),
         size: if meta.is_dir() { 0 } else { meta.len() },
@@ -409,6 +414,7 @@ mod tests {
             .stat(key, "/Internal shared storage/DCIM/IMG_0001.jpg")
             .expect("stat");
         assert_eq!(one.name, "IMG_0001.jpg");
+        assert_eq!(one.id, files[0].id);
         assert!(gvfs.stat(key, "/").expect("root").is_folder);
 
         let mut copied = Vec::new();

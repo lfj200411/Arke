@@ -138,8 +138,9 @@ used. Feedback in [issues](https://github.com/Koimsurai/Arke/issues) is welcome.
   Explorer, browsers, VS Code) get them straight from there; for the others Arke downloads the files
   (up to 4 GB) as you let go, with progress and Cancel.
 - OneDrive and other cloud folders with sync status. Previews never download online-only files.
-- Phones and other devices connected by USB show under This PC: browse them, open files and copy them
-  to the PC (read-only for now, so nothing on the device changes).
+- Phones and other devices connected by USB show under This PC: browse them, open files and copy
+  them to the PC. With Android set to file transfer, files can also be copied onto writable
+  storage, and files and folders created, renamed and deleted there.
 - A BitLocker drive that is locked has an Unlock button where its contents would be, which shows
   Windows' own dialog and opens the drive once it is unlocked.
 - A folder you have no permission to open offers "Get access permanently…", File Explorer's

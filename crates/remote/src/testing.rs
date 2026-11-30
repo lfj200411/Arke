@@ -148,6 +148,7 @@ impl russh_sftp::server::Handler for Sftp {
             .read(flags.contains(OpenFlags::READ))
             .write(flags.contains(OpenFlags::WRITE))
             .create(flags.contains(OpenFlags::CREATE))
+            .create_new(flags.contains(OpenFlags::EXCLUDE))
             .truncate(flags.contains(OpenFlags::TRUNCATE))
             .open(path)
             .map_err(|e| code(&e))?;

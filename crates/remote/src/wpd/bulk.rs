@@ -38,6 +38,7 @@ enum Sent {
 
 #[implement(IPortableDevicePropertiesBulkCallback)]
 struct Receiver {
+    session: u64,
     tx: flume::Sender<Sent>,
 }
 
@@ -52,7 +53,9 @@ impl IPortableDevicePropertiesBulkCallback_Impl for Receiver_Impl {
         results: Ref<'_, IPortableDeviceValuesCollection>,
     ) -> windows::core::Result<()> {
         // Ignored here and below: nobody is waiting anymore.
-        let _ = self.tx.send(Sent::Objects(read(results.ok()?)?));
+        let _ = self
+            .tx
+            .send(Sent::Objects(read(results.ok()?, self.session)?));
         Ok(())
     }
 
@@ -64,7 +67,10 @@ impl IPortableDevicePropertiesBulkCallback_Impl for Receiver_Impl {
 
 /// The objects in one part of the answer. One whose id, kind or name didn't come along is left
 /// out, to be asked for by itself.
-fn read(results: &IPortableDeviceValuesCollection) -> windows::core::Result<Vec<Child>> {
+fn read(
+    results: &IPortableDeviceValuesCollection,
+    session: u64,
+) -> windows::core::Result<Vec<Child>> {
     let mut count = 0u32;
     // SAFETY: a COM call on the thread that got the results; the out pointer is valid.
     unsafe { results.GetCount(&raw mut count) }?;
@@ -76,7 +82,9 @@ fn read(results: &IPortableDeviceValuesCollection) -> windows::core::Result<Vec<
         if unsafe { values.GetGuidValue(&WPD_OBJECT_CONTENT_TYPE) }.is_err() {
             continue;
         }
-        objects.extend(text_value(&values, &WPD_OBJECT_ID).and_then(|id| child_from(&id, &values)));
+        objects.extend(
+            text_value(&values, &WPD_OBJECT_ID).and_then(|id| child_from(&id, &values, session)),
+        );
     }
     Ok(objects)
 }
@@ -87,10 +95,11 @@ pub(super) fn children(
     properties: &IPortableDeviceProperties,
     keys: &IPortableDeviceKeyCollection,
     parent: &str,
+    session: u64,
 ) -> Option<HashMap<String, Child>> {
     let bulk: IPortableDevicePropertiesBulk = properties.cast().ok()?;
     let (tx, rx) = flume::unbounded();
-    let receiver: IPortableDevicePropertiesBulkCallback = Receiver { tx }.into();
+    let receiver: IPortableDevicePropertiesBulkCallback = Receiver { tx, session }.into();
     let parent = wide(parent);
     // SAFETY: a COM call on the WPD thread; the format is static, parent is NUL-terminated and
     // outlives the call.
